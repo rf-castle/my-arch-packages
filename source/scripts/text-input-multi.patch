@@ -1,0 +1,70 @@
+diff --git a/sway/input/text_input.c b/sway/input/text_input.c
+index e496bff1b..69605a575 100644
+--- a/sway/input/text_input.c
++++ b/sway/input/text_input.c
+@@ -23,11 +23,35 @@ static struct sway_text_input *relay_get_focusable_text_input(
+ 	return NULL;
+ }
+ 
++/*
++ * A client may create several text inputs (e.g. one per toplevel, as the
++ * JetBrains Runtime does), and all of them receive enter for the focused
++ * surface. Prefer the one that is actually enabled, otherwise the input
++ * method's output goes to a disabled text input and is silently dropped.
++ */
+ static struct sway_text_input *relay_get_focused_text_input(
+ 		struct sway_input_method_relay *relay) {
+-	struct sway_text_input *text_input = NULL;
++	struct sway_text_input *text_input = NULL, *fallback = NULL;
+ 	wl_list_for_each(text_input, &relay->text_inputs, link) {
+ 		if (text_input->input->focused_surface) {
++			if (text_input->input->current_enabled) {
++				return text_input;
++			}
++			if (!fallback) {
++				fallback = text_input;
++			}
++		}
++	}
++	return fallback;
++}
++
++static struct sway_text_input *relay_get_other_enabled_text_input(
++		struct sway_input_method_relay *relay,
++		struct sway_text_input *except) {
++	struct sway_text_input *text_input = NULL;
++	wl_list_for_each(text_input, &relay->text_inputs, link) {
++		if (text_input != except && text_input->input->focused_surface
++				&& text_input->input->current_enabled) {
+ 			return text_input;
+ 		}
+ 	}
+@@ -273,6 +297,16 @@ static void handle_text_input_commit(struct wl_listener *listener,
+ 		sway_log(SWAY_INFO, "Text input committed, but input method is gone");
+ 		return;
+ 	}
++	/*
++	 * wlroots keeps current_enabled across leave, so a client that does not
++	 * send disable before losing focus (e.g. the JetBrains Runtime) re-enables
++	 * through a plain commit and never emits the enable signal. We deactivated
++	 * the input method when focus left, so activate it again here.
++	 */
++	if (!text_input->relay->input_method->active) {
++		sway_log(SWAY_DEBUG, "Text input re-enabled without disable, activating");
++		wlr_input_method_v2_send_activate(text_input->relay->input_method);
++	}
+ 	relay_send_im_state(text_input->relay, text_input->input);
+ }
+ 
+@@ -294,6 +328,11 @@ static void handle_text_input_disable(struct wl_listener *listener,
+ 		sway_log(SWAY_DEBUG, "Disabling text input, but no longer focused");
+ 		return;
+ 	}
++	if (relay_get_other_enabled_text_input(text_input->relay, text_input)) {
++		// Another text input of the same client still owns the input method
++		sway_log(SWAY_DEBUG, "Disabling text input, but another one is enabled");
++		return;
++	}
+ 	relay_disable_text_input(text_input->relay, text_input);
+ }
+ 
