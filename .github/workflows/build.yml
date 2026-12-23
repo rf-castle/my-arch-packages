@@ -18,7 +18,7 @@ env:
   PYTHON_PACKAGES: "python-oci oci-cli python-terminaltables3"
   # scripts/のパッチだけを変えたパッケージ(公式のバージョンは変わらない)
   # "<ディレクトリ名>:<番号>" で、pkgrelを "<pkgrel>.<番号>" にする。パッチを変えたら番号を上げる
-  PATCH_REVISIONS: "sway-tabs-render-hidden:6"
+  PATCH_REVISIONS: "sway-tabs-render-hidden:7"
   # source/から消したパッケージ。deployで既存パッケージを取り直すときに除外し、リポジトリから消す
   REMOVED_PACKAGES: "plasma-workspace plasma-workspace-debug plasma-x11-session i3-wm i3-wm-debug"
 

@@ -12,6 +12,7 @@ cp "$(dirname "$0")/kde-plasma-shell.patch" $PACKAGE_PATH
 cp "$(dirname "$0")/kde-window-management.patch" $PACKAGE_PATH
 cp "$(dirname "$0")/kde-virtual-desktop.patch" $PACKAGE_PATH
 cp "$(dirname "$0")/background-hidden-frames.patch" $PACKAGE_PATH
+cp "$(dirname "$0")/layer-shell-on-demand-focus.patch" $PACKAGE_PATH
 
 # タグ署名(?signed)を検証するための鍵をbuilderに取り込む
 sudo -u builder gpg --import "$PACKAGE_PATH"/keys/pgp/*.asc
@@ -41,7 +42,7 @@ check '"$_pkgname::git+'
 # source行・sha512sums行
 # 複数行に渡るため、perlを使って行を追加
 perl -0777 -i -pe '
-  s/(^source=\([\s\S]*?)(\))/\1\n        "tabs-render-hidden.patch"\n        "text-input-multi.patch"\n        "kde-output-order.patch"\n        "kde-plasma-shell.patch"\n        "kde-window-management.patch"\n        "kde-virtual-desktop.patch"\n        "background-hidden-frames.patch"\2/m
+  s/(^source=\([\s\S]*?)(\))/\1\n        "tabs-render-hidden.patch"\n        "text-input-multi.patch"\n        "kde-output-order.patch"\n        "kde-plasma-shell.patch"\n        "kde-window-management.patch"\n        "kde-virtual-desktop.patch"\n        "background-hidden-frames.patch"\n        "layer-shell-on-demand-focus.patch"\2/m
 ' PKGBUILD
 check '"tabs-render-hidden.patch"'
 check '"text-input-multi.patch"'
@@ -50,8 +51,9 @@ check '"kde-plasma-shell.patch"'
 check '"kde-window-management.patch"'
 check '"kde-virtual-desktop.patch"'
 check '"background-hidden-frames.patch"'
+check '"layer-shell-on-demand-focus.patch"'
 perl -0777 -i -pe '
-  s/(^sha512sums=\([\s\S]*?)(\))/\1\n            '\''0412dd0f61e4d121349103c6469e1314075f26a906e8bdfbf4974c4090d7906cb9434e8db308bb9304dc5e9b13a6bff181096cafd3b365effe61583b84dd7909'\''\n            '\''7350a20c34b81067d31dab8001e170ca8f22dd5ad6425a304498e220142c30babd396579856e900503875f9ea465d6353f8dcceb291489a9ceeac71b1f03e355'\''\n            '\''648dcbf68524e6200bf1d31e74becc2bc558f951137b7fef1d397f3b06c17ce8c180ab7210931a9ee5e5b000cc5eddcefd4171be2888544a62a8fd29f6c166fd'\''\n            '\''e238537de5226ebf40d4c3018ff3902cbee2a952394ff51c6a07e46a0cec80af26ad309d91059e2d5772f8b6c73d8866891201fef5814e5f4fdc986cefbfa7c8'\''\n            '\''edcb67bfe736b1df941ff5b2306a6b8201ea6a6bd6917b939987e2a91eed667cf8921e421ac9eaff0f19ac3bb36b6563ce08e7ccac97a55dd2f3ff0025492e61'\''\n            '\''492fb6ac7af86e4ce9822a1a2cfc1272b22eb6e662fe1c10e7506043e4dd355fc6d36ba1f3b515a7ce4b52d6d563b3d4f47f5f36a34d6658d37b4d74642a2a86'\''\n            '\''7730897597a578c28c24688c109388a4d730325823aa053803296f36878f0e4fd6e75a564cb5d72b18f7eef07c809a0e923acbf376d7258e8faa26d13d84a938'\''\2/m
+  s/(^sha512sums=\([\s\S]*?)(\))/\1\n            '\''0412dd0f61e4d121349103c6469e1314075f26a906e8bdfbf4974c4090d7906cb9434e8db308bb9304dc5e9b13a6bff181096cafd3b365effe61583b84dd7909'\''\n            '\''7350a20c34b81067d31dab8001e170ca8f22dd5ad6425a304498e220142c30babd396579856e900503875f9ea465d6353f8dcceb291489a9ceeac71b1f03e355'\''\n            '\''648dcbf68524e6200bf1d31e74becc2bc558f951137b7fef1d397f3b06c17ce8c180ab7210931a9ee5e5b000cc5eddcefd4171be2888544a62a8fd29f6c166fd'\''\n            '\''e238537de5226ebf40d4c3018ff3902cbee2a952394ff51c6a07e46a0cec80af26ad309d91059e2d5772f8b6c73d8866891201fef5814e5f4fdc986cefbfa7c8'\''\n            '\''edcb67bfe736b1df941ff5b2306a6b8201ea6a6bd6917b939987e2a91eed667cf8921e421ac9eaff0f19ac3bb36b6563ce08e7ccac97a55dd2f3ff0025492e61'\''\n            '\''492fb6ac7af86e4ce9822a1a2cfc1272b22eb6e662fe1c10e7506043e4dd355fc6d36ba1f3b515a7ce4b52d6d563b3d4f47f5f36a34d6658d37b4d74642a2a86'\''\n            '\''7730897597a578c28c24688c109388a4d730325823aa053803296f36878f0e4fd6e75a564cb5d72b18f7eef07c809a0e923acbf376d7258e8faa26d13d84a938'\''\n            '\''c901dfa9df4d1b9de44701526347387a175a65dbce75ba5e55e078ac6d33a7283352d0c1024bd835938a0b4e2b67972af18f5f87952672c1d167a59a252999b5'\''\2/m
 ' PKGBUILD
 check '0412dd0f61e4d121'
 check '7350a20c34b81067'
@@ -60,6 +62,7 @@ check 'e238537de5226ebf'
 check 'edcb67bfe736b1df'
 check '492fb6ac7af86e4c'
 check '7730897597a578c2'
+check 'c901dfa9df4d1b9d'
 
 # ソースディレクトリの参照を$_pkgnameにする(ライセンスのインストール先は$pkgnameのまま)
 sed -i -e 's|cd "\$pkgname"|cd "$_pkgname"|' \
@@ -83,7 +86,9 @@ check '"$_pkgname/LICENSE"'
 # ワークスペースが仮想デスクトップとしてPlasmaのページャーに出て、切り替えやウィンドウの移動ができる
 # background-hidden-frames.patch: ウィンドウで隠れた壁紙にもframe callbackを返す。
 # これがないと、画面が隠れた状態で起動したplasmashellがパネルを出さないことがある
-sed -i 's|^\(  patch -Np1 -i "\$srcdir/remove_git_version_format.patch"\)$|&\n  patch -Np1 -i "$srcdir/tabs-render-hidden.patch"\n  patch -Np1 -i "$srcdir/text-input-multi.patch"\n  patch -Np1 -i "$srcdir/kde-output-order.patch"\n  patch -Np1 -i "$srcdir/kde-plasma-shell.patch"\n  patch -Np1 -i "$srcdir/kde-window-management.patch"\n  patch -Np1 -i "$srcdir/kde-virtual-desktop.patch"\n  patch -Np1 -i "$srcdir/background-hidden-frames.patch"|' PKGBUILD
+# layer-shell-on-demand-focus.patch: 上流のcff7a88bdaと33ae5a92d5(1.12より後)。フォーカスをon-demandで受け取る
+# layer-shellの表示(KRunnerなど)が、表示直後にフォーカスを失い、文字が後ろのウィンドウに入るのを直す
+sed -i 's|^\(  patch -Np1 -i "\$srcdir/remove_git_version_format.patch"\)$|&\n  patch -Np1 -i "$srcdir/tabs-render-hidden.patch"\n  patch -Np1 -i "$srcdir/text-input-multi.patch"\n  patch -Np1 -i "$srcdir/kde-output-order.patch"\n  patch -Np1 -i "$srcdir/kde-plasma-shell.patch"\n  patch -Np1 -i "$srcdir/kde-window-management.patch"\n  patch -Np1 -i "$srcdir/kde-virtual-desktop.patch"\n  patch -Np1 -i "$srcdir/background-hidden-frames.patch"\n  patch -Np1 -i "$srcdir/layer-shell-on-demand-focus.patch"|' PKGBUILD
 check 'patch -Np1 -i "$srcdir/tabs-render-hidden.patch"'
 check 'patch -Np1 -i "$srcdir/text-input-multi.patch"'
 check 'patch -Np1 -i "$srcdir/kde-output-order.patch"'
@@ -91,5 +96,6 @@ check 'patch -Np1 -i "$srcdir/kde-plasma-shell.patch"'
 check 'patch -Np1 -i "$srcdir/kde-window-management.patch"'
 check 'patch -Np1 -i "$srcdir/kde-virtual-desktop.patch"'
 check 'patch -Np1 -i "$srcdir/background-hidden-frames.patch"'
+check 'patch -Np1 -i "$srcdir/layer-shell-on-demand-focus.patch"'
 
 popd

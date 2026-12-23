@@ -1,0 +1,22 @@
+diff --git a/sway/desktop/layer_shell.c b/sway/desktop/layer_shell.c
+index 262c561..f89633d 100644
+--- a/sway/desktop/layer_shell.c
++++ b/sway/desktop/layer_shell.c
+@@ -135,7 +135,7 @@ void arrange_layers(struct sway_output *output) {
+ 			seat_set_focus_layer(seat, topmost->layer_surface);
+ 		} else if (seat->focused_layer &&
+ 				seat->focused_layer->current.keyboard_interactive
+-					!= ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE) {
++					== ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE) {
+ 			seat_set_focus_layer(seat, NULL);
+ 		}
+ 	}
+@@ -329,7 +329,7 @@ static void handle_map(struct wl_listener *listener, void *data) {
+ 		wl_list_for_each(seat, &server.input->seats, link) {
+ 			// but only if the currently focused layer has a lower precedence
+ 			if (!seat->focused_layer ||
+-					seat->focused_layer->current.layer >= layer_surface->current.layer) {
++					seat->focused_layer->current.layer <= layer_surface->current.layer) {
+ 				seat_set_focus_layer(seat, layer_surface);
+ 			}
+ 		}
