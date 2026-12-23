@@ -1,0 +1,1218 @@
+diff --git a/include/sway/desktop/plasma_virtual_desktop.h b/include/sway/desktop/plasma_virtual_desktop.h
+new file mode 100644
+index 0000000..f243575
+--- /dev/null
++++ b/include/sway/desktop/plasma_virtual_desktop.h
+@@ -0,0 +1,53 @@
++#ifndef _SWAY_DESKTOP_PLASMA_VIRTUAL_DESKTOP_H
++#define _SWAY_DESKTOP_PLASMA_VIRTUAL_DESKTOP_H
++#include <stdbool.h>
++#include <wayland-server-core.h>
++#include "list.h"
++
++struct sway_output;
++struct sway_plasma_desktop;
++struct sway_workspace;
++
++/**
++ * org_kde_plasma_virtual_desktop_management: shows every workspace as a
++ * virtual desktop, for the pager and the task manager of plasmashell.
++ *
++ * The desktops of all outputs are in one list, in the order in which the
++ * command "workspace next" goes through them. It's updated together with the
++ * windows, see sway_plasma_window_management.
++ */
++struct sway_plasma_virtual_desktop_management {
++	struct wl_global *global;
++	struct wl_list resources; // wl_resource_get_link()
++	list_t *desktops; // struct sway_plasma_desktop *, as the clients know them
++	bool changed; // whether to send done
++
++	struct wl_listener display_destroy;
++};
++
++struct sway_plasma_virtual_desktop_management *
++sway_plasma_virtual_desktop_management_create(struct wl_display *display);
++
++/**
++ * Must be called when a workspace or an output goes away.
++ */
++void sway_plasma_virtual_desktops_handle_workspace_destroy(
++	struct sway_workspace *workspace);
++void sway_plasma_virtual_desktops_handle_output_disable(
++	struct sway_output *output);
++
++/**
++ * Tell the clients about new desktops. The windows are updated between this and
++ * the other changes, so that they never are on a desktop which doesn't exist.
++ */
++void sway_plasma_virtual_desktops_begin_update(void);
++void sway_plasma_virtual_desktops_finish_update(void);
++
++const char *sway_plasma_desktop_get_id(struct sway_plasma_desktop *desktop);
++
++/**
++ * Get the workspace of a desktop, or NULL if there is no such desktop.
++ */
++struct sway_workspace *sway_plasma_desktop_get_workspace(const char *id);
++
++#endif
+diff --git a/include/sway/desktop/plasma_window_management.h b/include/sway/desktop/plasma_window_management.h
+index f1669b7..8678831 100644
+--- a/include/sway/desktop/plasma_window_management.h
++++ b/include/sway/desktop/plasma_window_management.h
+@@ -5,6 +5,8 @@
+ #include <wayland-server-core.h>
+ #include "list.h"
+ 
++#define SWAY_PLASMA_UUID_SIZE 39
++
+ struct sway_view;
+ 
+ /**
+@@ -15,7 +17,7 @@ struct sway_view;
+  * something may have changed, sway_plasma_window_management_schedule_update()
+  * is called, which compares all windows to what the clients know. This happens
+  * at most every PLASMA_UPDATE_INTERVAL milliseconds, and not at all as long as
+- * there are no clients.
++ * there are no clients. The virtual desktops are part of this too.
+  */
+ struct sway_plasma_window_management {
+ 	struct wl_global *global;
+@@ -43,6 +45,11 @@ struct sway_plasma_window_management *sway_plasma_window_management_create(
+  */
+ void sway_plasma_window_management_schedule_update(void);
+ 
++/**
++ * Update the clients at once, e.g. before a new client is told everything.
++ */
++void sway_plasma_window_management_update(void);
++
+ /**
+  * Add a view to the list when it's mapped. Clients are told about it on the
+  * next update. Returns NULL on failure.
+@@ -51,4 +58,12 @@ struct sway_plasma_toplevel *sway_plasma_toplevel_create(struct sway_view *view)
+ 
+ void sway_plasma_toplevel_destroy(struct sway_plasma_toplevel *toplevel);
+ 
++void sway_plasma_generate_uuid(char uuid[static SWAY_PLASMA_UUID_SIZE]);
++
++/**
++ * Store a copy of a string which is short enough for a Wayland message.
++ * Returns whether it's different from the old one.
++ */
++bool sway_plasma_update_string(char **dst, const char *src);
++
+ #endif
+diff --git a/include/sway/server.h b/include/sway/server.h
+index 4e93d02..e33ca13 100644
+--- a/include/sway/server.h
++++ b/include/sway/server.h
+@@ -133,6 +133,7 @@ struct sway_server {
+ 	struct sway_kde_output_order_v1 *kde_output_order_v1;
+ 	struct sway_plasma_shell *plasma_shell;
+ 	struct sway_plasma_window_management *plasma_window_management;
++	struct sway_plasma_virtual_desktop_management *plasma_virtual_desktops;
+ 
+ 	struct wl_list pending_launcher_ctxs; // launcher_ctx::link
+ 
+diff --git a/include/sway/tree/workspace.h b/include/sway/tree/workspace.h
+index 50bf02c..8786c0b 100644
+--- a/include/sway/tree/workspace.h
++++ b/include/sway/tree/workspace.h
+@@ -53,6 +53,7 @@ struct sway_workspace {
+ 
+ 	struct sway_workspace_state current;
+ 	struct wlr_ext_workspace_handle_v1 *ext_workspace; // Always set.
++	struct sway_plasma_desktop *plasma_desktop; // NULL if not announced
+ };
+ 
+ struct workspace_config *workspace_find_config(const char *ws_name);
+diff --git a/protocols/meson.build b/protocols/meson.build
+index 692c51c..671208c 100644
+--- a/protocols/meson.build
++++ b/protocols/meson.build
+@@ -12,6 +12,7 @@ protocols = [
+ 	wl_protocol_dir / 'staging/cursor-shape/cursor-shape-v1.xml',
+ 	wl_protocol_dir / 'unstable/xdg-output/xdg-output-unstable-v1.xml',
+ 	'kde-output-order-v1.xml',
++	'org-kde-plasma-virtual-desktop.xml',
+ 	'plasma-shell.xml',
+ 	'plasma-window-management.xml',
+ 	'wlr-layer-shell-unstable-v1.xml',
+diff --git a/protocols/org-kde-plasma-virtual-desktop.xml b/protocols/org-kde-plasma-virtual-desktop.xml
+new file mode 100644
+index 0000000..0e686a9
+--- /dev/null
++++ b/protocols/org-kde-plasma-virtual-desktop.xml
+@@ -0,0 +1,144 @@
++<?xml version="1.0" encoding="UTF-8"?>
++<protocol name="org_kde_plasma_virtual_desktop">
++  <copyright><![CDATA[
++    SPDX-FileCopyrightText: 2018 Marco Martin
++
++    SPDX-License-Identifier: LGPL-2.1-or-later
++  ]]></copyright>
++
++<interface name="org_kde_plasma_virtual_desktop_management" version="4">
++    <request name="get_virtual_desktop">
++        <description summary="get the org_kde_plasma_virtual_desktop interface for a desktop">
++            Given the id of a particular virtual desktop, get the corresponding org_kde_plasma_virtual_desktop which represents only the desktop with that id.
++
++            Warning! The protocol described in this file is a desktop environment
++            implementation detail. Regular clients must not use this protocol.
++            Backward incompatible changes may be added without bumping the major
++            version of the extension.
++        </description>
++        <arg name="id" type="new_id" interface="org_kde_plasma_virtual_desktop"/>
++        <arg name="desktop_id" type="string" summary="Unique id of the desktop"/>
++    </request>
++
++    <request name="request_create_virtual_desktop">
++        <description summary="ask for the creation of a new desktop at a specified position">
++            Ask the server to create a new virtual desktop, and position it at a specified position. If the position is zero or less, it will be positioned at the beginning, if the position is the count or more, it will be positioned at the end.
++        </description>
++        <arg name="name" type="string" summary="The user readable name we want for the desktop"/>
++        <arg name="position" type="uint" summary="The position we want for the desktop"/>
++    </request>
++
++    <request name="request_remove_virtual_desktop">
++        <description summary="ask for a desktop removal identified by id">
++            Ask the server to get rid of a virtual desktop, the server may or may not acconsent to the request.
++        </description>
++        <arg name="desktop_id" type="string" summary="Unique id of the desktop"/>
++    </request>
++
++    <event name="desktop_created">
++        <description summary="Emitted when a new desktop has been created"></description>
++        <arg name="desktop_id" type="string" summary="Unique id of the desktop"/>
++        <arg name="position" type="uint" summary="Position of this desktop, to ensure the client and the server will see desktops in the same order"/>
++    </event>
++
++    <!--TODO: maybe the removed signal of the desktop object is enough?-->
++    <event name="desktop_removed">
++        <description summary="Emitted when a desktop has been removed"></description>
++        <arg name="desktop_id" type="string" summary="Unique id of the desktop"/>
++    </event>
++
++    <event name="done">
++        <description summary="sent all information about desktops">
++            This event is sent after all other properties have been sent after
++            binding to the desktop manager global and after all changes to
++            org_kde_plasma_virtual_desktop_management and org_kde_plasma_virtual_desktop
++            properties have been sent.
++
++            This allows changes to org_kde_plasma_virtual_desktop_management and
++            org_kde_plasma_virtual_desktop properties to be seen as atomic, even
++            if they happen via multiple events.
++        </description>
++    </event>
++
++    <event name="rows" since="2">
++        <arg name="rows" type="uint" summary="Number of rows the virtual desktops are laid out into."/>
++    </event>
++</interface>
++
++<interface name="org_kde_plasma_virtual_desktop" version="4">
++    <request name="request_activate">
++        <description summary="Requests this desktop to be activated">
++            Request the server to set the status of this desktop to active: The server is free to consent or deny the request. This will be the new "current" virtual desktop of the system.
++        </description>
++    </request>
++
++    <event name="desktop_id">
++        <description summary="The desktop got an id">
++            The format of the id is decided by the compositor implementation. A desktop id univocally identifies a virtual desktop and must be guaranteed to never exist two desktops with the same id. The format of the string id is up to the server implementation.
++        </description>
++        <arg name="desktop_id" type="string" summary="Unique id of the desktop"/>
++    </event>
++
++    <event name="name">
++        <arg name="name" type="string" summary="User readable descriptive name for the desktop"/>
++    </event>
++
++    <event name="activated">
++        <description summary="The desktop has been activated">
++            The desktop will be the new "current" desktop of the system. The server may support either one virtual desktop active at a time, or other combinations such as one virtual desktop active per screen.
++            Windows associated to this virtual desktop will be shown.
++        </description>
++    </event>
++
++    <event name="deactivated">
++        <description summary="This desktop is no longer active">
++            Windows that were associated only to this desktop will be hidden.
++        </description>
++    </event>
++
++    <event name="done">
++        <description summary="sent all information about desktops">
++            This event is sent after all other properties has been
++            sent after binding to the desktop object and after any
++            other property changes done after that. This allows
++            changes to the org_kde_plasma_virtual_desktop properties to be seen as
++            atomic, even if they happen via multiple events.
++        </description>
++    </event>
++
++    <event name="removed">
++        <description summary="This desktop has been removed">
++            This virtual desktop has just been removed by the server:
++            All windows will lose the association to this desktop.
++        </description>
++    </event>
++
++    <event name="position" since="3">
++        <description summary="virtual desktop position">
++            The position of the virtual desktop in the desktop list. The virtual
++            desktop position is in the [0, N - 1] range, where N is the number of
++            virtual desktops.
++        </description>
++        <arg name="index" type="uint" summary="virtual desktop position"/>
++    </event>
++
++    <event name="output_entered" since="4">
++        <description summary="This desktop became active on an output">
++            This event is sent when the desktop becomes active on an output. The desktop can be active on multiple
++            outputs simultaneously. Each output has exactly one active desktop at a time (the one that entered it last).
++        </description>
++        <arg name="output_name" type="string" summary="name of the output" />
++    </event>
++
++    <request name="request_enter_output" since="4">
++        <description summary="Requests this desktop to be activated on an output">
++            Request the server to activate the desktop on a given output.
++            The server may deny the request.
++            If the request is granted, the server will deactivate the previous desktop on the output.
++            The server may activate the desktop on other outputs as well.
++        </description>
++        <arg name="output_name" type="string" summary="name of the output" />
++    </request>
++</interface>
++
++</protocol>
+diff --git a/sway/commands/rename.c b/sway/commands/rename.c
+index 63fac05..4bde535 100644
+--- a/sway/commands/rename.c
++++ b/sway/commands/rename.c
+@@ -6,6 +6,7 @@
+ #include "stringop.h"
+ #include "sway/commands.h"
+ #include "sway/config.h"
++#include "sway/desktop/plasma_window_management.h"
+ #include "sway/ipc-server.h"
+ #include "sway/output.h"
+ #include "sway/desktop/launcher.h"
+@@ -97,6 +98,7 @@ struct cmd_results *cmd_rename(int argc, char **argv) {
+ 	workspace->name = new_name;
+ 
+ 	wlr_ext_workspace_handle_v1_set_name(workspace->ext_workspace, workspace->name);
++	sway_plasma_window_management_schedule_update();
+ 
+ 	output_sort_workspaces(workspace->output);
+ 	ipc_event_workspace(NULL, workspace, "rename");
+diff --git a/sway/desktop/plasma_virtual_desktop.c b/sway/desktop/plasma_virtual_desktop.c
+new file mode 100644
+index 0000000..fbbc6f6
+--- /dev/null
++++ b/sway/desktop/plasma_virtual_desktop.c
+@@ -0,0 +1,466 @@
++#include <ctype.h>
++#include <limits.h>
++#include <stdlib.h>
++#include <string.h>
++#include <wayland-server-core.h>
++#include <wlr/types/wlr_output.h>
++#include "log.h"
++#include "org-kde-plasma-virtual-desktop-protocol.h"
++#include "sway/desktop/plasma_virtual_desktop.h"
++#include "sway/desktop/plasma_window_management.h"
++#include "sway/desktop/transaction.h"
++#include "sway/input/input-manager.h"
++#include "sway/input/seat.h"
++#include "sway/output.h"
++#include "sway/server.h"
++#include "sway/tree/root.h"
++#include "sway/tree/workspace.h"
++
++#define PLASMA_VIRTUAL_DESKTOP_VERSION 4
++
++struct sway_plasma_desktop {
++	struct sway_workspace *workspace; // NULL if it's about to be removed
++	char id[SWAY_PLASMA_UUID_SIZE];
++	struct wl_list resources; // wl_resource_get_link()
++
++	// What the clients know
++	char *name;
++	bool active;
++	uint32_t position;
++	char *output; // where it's visible, or NULL
++};
++
++/*
++ * Desktops
++ */
++
++static void desktop_handle_request_activate(struct wl_client *client,
++		struct wl_resource *resource) {
++	struct sway_plasma_desktop *desktop = wl_resource_get_user_data(resource);
++	if (desktop && desktop->workspace) {
++		workspace_switch(desktop->workspace);
++		transaction_commit_dirty();
++	}
++}
++
++static void desktop_handle_request_enter_output(struct wl_client *client,
++		struct wl_resource *resource, const char *output_name) {
++	// A workspace belongs to one output. Like the workspace command, show it
++	// there instead of moving it to the output of the pager.
++	desktop_handle_request_activate(client, resource);
++}
++
++static const struct org_kde_plasma_virtual_desktop_interface desktop_impl = {
++	.request_activate = desktop_handle_request_activate,
++	.request_enter_output = desktop_handle_request_enter_output,
++};
++
++static void desktop_handle_resource_destroy(struct wl_resource *resource) {
++	wl_list_remove(wl_resource_get_link(resource));
++}
++
++static void desktop_send_output(struct sway_plasma_desktop *desktop,
++		struct wl_resource *resource) {
++	if (desktop->output && wl_resource_get_version(resource) >=
++			ORG_KDE_PLASMA_VIRTUAL_DESKTOP_OUTPUT_ENTERED_SINCE_VERSION) {
++		org_kde_plasma_virtual_desktop_send_output_entered(resource,
++			desktop->output);
++	}
++}
++
++static void desktop_send_position(struct sway_plasma_desktop *desktop,
++		struct wl_resource *resource) {
++	if (wl_resource_get_version(resource) >=
++			ORG_KDE_PLASMA_VIRTUAL_DESKTOP_POSITION_SINCE_VERSION) {
++		org_kde_plasma_virtual_desktop_send_position(resource, desktop->position);
++	}
++}
++
++static void desktop_destroy(struct sway_plasma_desktop *desktop) {
++	// There is no destroy request, so the client may still use the objects
++	struct wl_resource *resource, *tmp;
++	wl_resource_for_each_safe(resource, tmp, &desktop->resources) {
++		org_kde_plasma_virtual_desktop_send_removed(resource);
++		wl_resource_set_user_data(resource, NULL);
++		wl_list_remove(wl_resource_get_link(resource));
++		wl_list_init(wl_resource_get_link(resource));
++	}
++	free(desktop->name);
++	free(desktop->output);
++	free(desktop);
++}
++
++const char *sway_plasma_desktop_get_id(struct sway_plasma_desktop *desktop) {
++	return desktop->id;
++}
++
++static struct sway_plasma_desktop *desktop_from_id(const char *id) {
++	list_t *desktops = server.plasma_virtual_desktops->desktops;
++	for (int i = 0; i < desktops->length; ++i) {
++		struct sway_plasma_desktop *desktop = desktops->items[i];
++		if (desktop->workspace && strcmp(desktop->id, id) == 0) {
++			return desktop;
++		}
++	}
++	return NULL;
++}
++
++struct sway_workspace *sway_plasma_desktop_get_workspace(const char *id) {
++	struct sway_plasma_desktop *desktop = desktop_from_id(id);
++	return desktop ? desktop->workspace : NULL;
++}
++
++/*
++ * Updates
++ */
++
++static int get_workspace_number(struct sway_workspace *workspace) {
++	if (!isdigit((unsigned char)workspace->name[0])) {
++		return INT_MAX;
++	}
++	long number = strtol(workspace->name, NULL, 10);
++	return number < INT_MAX ? number : INT_MAX - 1;
++}
++
++static void add_workspaces(list_t *workspaces, struct sway_output *output) {
++	for (int i = 0; i < output->workspaces->length; ++i) {
++		// Numbers first, otherwise keep the order
++		struct sway_workspace *workspace = output->workspaces->items[i];
++		int index = workspaces->length;
++		while (index > 0 && get_workspace_number(workspaces->items[index - 1]) >
++				get_workspace_number(workspace)) {
++			--index;
++		}
++		list_insert(workspaces, index, workspace);
++	}
++}
++
++static list_t *get_workspaces(void) {
++	list_t *workspaces = create_list();
++	for (int i = 0; i < root->outputs->length; ++i) {
++		add_workspaces(workspaces, root->outputs->items[i]);
++	}
++	// While there are no outputs, the workspaces are here
++	add_workspaces(workspaces, root->fallback_output);
++	return workspaces;
++}
++
++void sway_plasma_virtual_desktops_begin_update(void) {
++	struct sway_plasma_virtual_desktop_management *manager =
++		server.plasma_virtual_desktops;
++	list_t *workspaces = get_workspaces();
++	for (int i = 0; i < workspaces->length; ++i) {
++		struct sway_workspace *workspace = workspaces->items[i];
++		if (workspace->plasma_desktop) {
++			continue;
++		}
++		struct sway_plasma_desktop *desktop = calloc(1, sizeof(*desktop));
++		if (!desktop) {
++			sway_log(SWAY_ERROR, "Allocation failed");
++			continue;
++		}
++		desktop->workspace = workspace;
++		sway_plasma_generate_uuid(desktop->id);
++		wl_list_init(&desktop->resources);
++		workspace->plasma_desktop = desktop;
++
++		// The position must not be larger than the number of desktops the
++		// client knows at this moment
++		int position = 0;
++		if (i > 0) {
++			struct sway_workspace *previous = workspaces->items[i - 1];
++			position = list_find(manager->desktops, previous->plasma_desktop) + 1;
++		}
++		list_insert(manager->desktops, position, desktop);
++		sway_plasma_update_string(&desktop->name, workspace->name);
++		struct wl_resource *resource;
++		wl_resource_for_each(resource, &manager->resources) {
++			org_kde_plasma_virtual_desktop_management_send_desktop_created(
++				resource, desktop->id, position);
++		}
++		manager->changed = true;
++	}
++	list_free(workspaces);
++}
++
++static void remove_desktops(
++		struct sway_plasma_virtual_desktop_management *manager) {
++	for (int i = manager->desktops->length - 1; i >= 0; --i) {
++		struct sway_plasma_desktop *desktop = manager->desktops->items[i];
++		if (desktop->workspace) {
++			continue;
++		}
++		list_del(manager->desktops, i);
++		struct wl_resource *resource;
++		wl_resource_for_each(resource, &manager->resources) {
++			org_kde_plasma_virtual_desktop_management_send_desktop_removed(
++				resource, desktop->id);
++		}
++		desktop_destroy(desktop);
++		manager->changed = true;
++	}
++}
++
++static void sort_desktops(
++		struct sway_plasma_virtual_desktop_management *manager) {
++	list_t *workspaces = get_workspaces();
++	manager->desktops->length = 0;
++	for (int i = 0; i < workspaces->length; ++i) {
++		struct sway_workspace *workspace = workspaces->items[i];
++		if (workspace->plasma_desktop) {
++			list_add(manager->desktops, workspace->plasma_desktop);
++		}
++	}
++	list_free(workspaces);
++}
++
++void sway_plasma_virtual_desktops_finish_update(void) {
++	struct sway_plasma_virtual_desktop_management *manager =
++		server.plasma_virtual_desktops;
++	remove_desktops(manager);
++	sort_desktops(manager);
++
++	struct sway_workspace *focused =
++		seat_get_focused_workspace(input_manager_current_seat());
++	struct wl_resource *resource;
++
++	// There must never be two active desktops
++	for (int i = 0; i < manager->desktops->length; ++i) {
++		struct sway_plasma_desktop *desktop = manager->desktops->items[i];
++		if (desktop->active && desktop->workspace != focused) {
++			desktop->active = false;
++			wl_resource_for_each(resource, &desktop->resources) {
++				org_kde_plasma_virtual_desktop_send_deactivated(resource);
++				org_kde_plasma_virtual_desktop_send_done(resource);
++			}
++			manager->changed = true;
++		}
++	}
++
++	for (int i = 0; i < manager->desktops->length; ++i) {
++		struct sway_plasma_desktop *desktop = manager->desktops->items[i];
++		struct sway_workspace *workspace = desktop->workspace;
++
++		bool new_name = sway_plasma_update_string(&desktop->name, workspace->name);
++		bool new_position = desktop->position != (uint32_t)i;
++		desktop->position = i;
++		bool activated = !desktop->active && workspace == focused;
++		desktop->active = workspace == focused;
++
++		struct sway_output *output = workspace->output;
++		bool visible = output && output->enabled &&
++			output_get_active_workspace(output) == workspace;
++		bool new_output = sway_plasma_update_string(&desktop->output,
++			visible ? output->wlr_output->name : NULL) && visible;
++
++		if (!new_name && !new_position && !activated && !new_output) {
++			continue;
++		}
++		manager->changed = true;
++		wl_resource_for_each(resource, &desktop->resources) {
++			if (new_name) {
++				org_kde_plasma_virtual_desktop_send_name(resource, desktop->name);
++			}
++			if (new_position) {
++				desktop_send_position(desktop, resource);
++			}
++			if (activated) {
++				org_kde_plasma_virtual_desktop_send_activated(resource);
++			}
++			if (new_output) {
++				desktop_send_output(desktop, resource);
++			}
++			org_kde_plasma_virtual_desktop_send_done(resource);
++		}
++	}
++
++	if (manager->changed) {
++		manager->changed = false;
++		wl_resource_for_each(resource, &manager->resources) {
++			org_kde_plasma_virtual_desktop_management_send_done(resource);
++		}
++	}
++}
++
++void sway_plasma_virtual_desktops_handle_workspace_destroy(
++		struct sway_workspace *workspace) {
++	if (workspace->plasma_desktop) {
++		// It's removed on the next update, after the windows have left it
++		workspace->plasma_desktop->workspace = NULL;
++		workspace->plasma_desktop = NULL;
++		sway_plasma_window_management_schedule_update();
++	}
++}
++
++void sway_plasma_virtual_desktops_handle_output_disable(
++		struct sway_output *output) {
++	if (!server.plasma_virtual_desktops) {
++		return;
++	}
++	// The client forgets what was visible there, so it must be sent again even
++	// if the output comes back at once
++	list_t *desktops = server.plasma_virtual_desktops->desktops;
++	for (int i = 0; i < desktops->length; ++i) {
++		struct sway_plasma_desktop *desktop = desktops->items[i];
++		if (desktop->output &&
++				strcmp(desktop->output, output->wlr_output->name) == 0) {
++			free(desktop->output);
++			desktop->output = NULL;
++		}
++	}
++	sway_plasma_window_management_schedule_update();
++}
++
++/*
++ * Global
++ */
++
++static void manager_handle_get_virtual_desktop(struct wl_client *client,
++		struct wl_resource *manager_resource, uint32_t id, const char *desktop_id) {
++	struct wl_resource *resource = wl_resource_create(client,
++		&org_kde_plasma_virtual_desktop_interface,
++		wl_resource_get_version(manager_resource), id);
++	if (!resource) {
++		wl_client_post_no_memory(client);
++		return;
++	}
++	struct sway_plasma_desktop *desktop = desktop_from_id(desktop_id);
++	wl_resource_set_implementation(resource, &desktop_impl, desktop,
++		desktop_handle_resource_destroy);
++	if (!desktop) {
++		// It was removed in the meantime
++		wl_list_init(wl_resource_get_link(resource));
++		org_kde_plasma_virtual_desktop_send_removed(resource);
++		return;
++	}
++
++	wl_list_insert(&desktop->resources, wl_resource_get_link(resource));
++	org_kde_plasma_virtual_desktop_send_desktop_id(resource, desktop->id);
++	org_kde_plasma_virtual_desktop_send_name(resource, desktop->name);
++	if (desktop->active) {
++		org_kde_plasma_virtual_desktop_send_activated(resource);
++	}
++	desktop_send_position(desktop, resource);
++	desktop_send_output(desktop, resource);
++	org_kde_plasma_virtual_desktop_send_done(resource);
++	// The position may have changed since desktop_created. The client only sorts
++	// the desktops when it gets this.
++	org_kde_plasma_virtual_desktop_management_send_done(manager_resource);
++}
++
++static void manager_handle_request_create_virtual_desktop(
++		struct wl_client *client, struct wl_resource *resource,
++		const char *name, uint32_t position) {
++	struct sway_workspace *focused =
++		seat_get_focused_workspace(input_manager_current_seat());
++	if (!focused || !focused->output || !focused->output->enabled) {
++		return;
++	}
++	char *workspace_name = *name ? strdup(name) :
++		workspace_next_name(focused->output->wlr_output->name);
++	if (workspace_name && !workspace_by_name(workspace_name)) {
++		// An empty workspace only exists while it's visible. The position
++		// follows from the name.
++		struct sway_workspace *workspace =
++			workspace_create(focused->output, workspace_name);
++		if (workspace) {
++			workspace_switch(workspace);
++		}
++		transaction_commit_dirty();
++	}
++	free(workspace_name);
++}
++
++static void manager_handle_request_remove_virtual_desktop(
++		struct wl_client *client, struct wl_resource *resource, const char *id) {
++	// Workspaces go away when they are empty and not visible. Don't move windows
++	// to another workspace, that would mess up its layout.
++	struct sway_workspace *workspace = sway_plasma_desktop_get_workspace(id);
++	if (workspace && workspace->output && workspace_is_empty(workspace)) {
++		struct sway_workspace *previous = workspace_output_prev(workspace);
++		if (previous && previous != workspace) {
++			workspace_switch(previous);
++			transaction_commit_dirty();
++		}
++	}
++}
++
++static const struct org_kde_plasma_virtual_desktop_management_interface
++		manager_impl = {
++	.get_virtual_desktop = manager_handle_get_virtual_desktop,
++	.request_create_virtual_desktop =
++		manager_handle_request_create_virtual_desktop,
++	.request_remove_virtual_desktop =
++		manager_handle_request_remove_virtual_desktop,
++};
++
++static void manager_handle_resource_destroy(struct wl_resource *resource) {
++	wl_list_remove(wl_resource_get_link(resource));
++}
++
++static void handle_bind(struct wl_client *client, void *data, uint32_t version,
++		uint32_t id) {
++	struct sway_plasma_virtual_desktop_management *manager = data;
++	struct wl_resource *resource = wl_resource_create(client,
++		&org_kde_plasma_virtual_desktop_management_interface, version, id);
++	if (!resource) {
++		wl_client_post_no_memory(client);
++		return;
++	}
++	wl_resource_set_implementation(resource, &manager_impl, manager,
++		manager_handle_resource_destroy);
++
++	sway_plasma_window_management_update();
++	wl_list_insert(&manager->resources, wl_resource_get_link(resource));
++	for (int i = 0; i < manager->desktops->length; ++i) {
++		struct sway_plasma_desktop *desktop = manager->desktops->items[i];
++		org_kde_plasma_virtual_desktop_management_send_desktop_created(
++			resource, desktop->id, i);
++	}
++	if (version >= ORG_KDE_PLASMA_VIRTUAL_DESKTOP_MANAGEMENT_ROWS_SINCE_VERSION) {
++		org_kde_plasma_virtual_desktop_management_send_rows(resource, 1);
++	}
++	org_kde_plasma_virtual_desktop_management_send_done(resource);
++}
++
++static void handle_display_destroy(struct wl_listener *listener, void *data) {
++	struct sway_plasma_virtual_desktop_management *manager =
++		wl_container_of(listener, manager, display_destroy);
++	for (int i = 0; i < manager->desktops->length; ++i) {
++		struct sway_plasma_desktop *desktop = manager->desktops->items[i];
++		if (desktop->workspace) {
++			desktop->workspace->plasma_desktop = NULL;
++		}
++		desktop_destroy(desktop);
++	}
++	list_free(manager->desktops);
++	wl_list_remove(&manager->display_destroy.link);
++	wl_global_destroy(manager->global);
++	server.plasma_virtual_desktops = NULL;
++	free(manager);
++}
++
++struct sway_plasma_virtual_desktop_management *
++sway_plasma_virtual_desktop_management_create(struct wl_display *display) {
++	struct sway_plasma_virtual_desktop_management *manager =
++		calloc(1, sizeof(*manager));
++	if (!manager) {
++		return NULL;
++	}
++	wl_list_init(&manager->resources);
++	manager->desktops = create_list();
++	if (manager->desktops) {
++		manager->global = wl_global_create(display,
++			&org_kde_plasma_virtual_desktop_management_interface,
++			PLASMA_VIRTUAL_DESKTOP_VERSION, manager, handle_bind);
++	}
++	if (!manager->global) {
++		list_free(manager->desktops);
++		free(manager);
++		return NULL;
++	}
++
++	manager->display_destroy.notify = handle_display_destroy;
++	wl_display_add_destroy_listener(display, &manager->display_destroy);
++	return manager;
++}
+diff --git a/sway/desktop/plasma_window_management.c b/sway/desktop/plasma_window_management.c
+index 304d8c8..5ddccb7 100644
+--- a/sway/desktop/plasma_window_management.c
++++ b/sway/desktop/plasma_window_management.c
+@@ -21,6 +21,7 @@
+ #include "sway/commands.h"
+ #include "sway/config.h"
+ #include "sway/desktop/plasma_shell.h"
++#include "sway/desktop/plasma_virtual_desktop.h"
+ #include "sway/desktop/plasma_window_management.h"
+ #include "sway/desktop/transaction.h"
+ #include "sway/input/cursor.h"
+@@ -60,7 +61,8 @@ enum plasma_toplevel_change {
+ 	CHANGE_CLIENT_GEOMETRY = 1 << 6,
+ 	CHANGE_PARENT = 1 << 7,
+ 	CHANGE_ICON = 1 << 8,
+-	CHANGE_ALL = (1 << 9) - 1,
++	CHANGE_DESKTOP = 1 << 9,
++	CHANGE_ALL = (1 << 10) - 1,
+ };
+ 
+ struct plasma_toplevel_state {
+@@ -71,14 +73,19 @@ struct plasma_toplevel_state {
+ 	struct wlr_box geometry; // including borders and the title bar
+ 	struct wlr_box client_geometry;
+ 	struct sway_plasma_toplevel *parent;
++	struct sway_plasma_desktop *desktop; // NULL if it's on all desktops
+ };
+ 
+ struct sway_plasma_toplevel {
+ 	struct sway_view *view;
+ 	uint32_t id;
+-	char uuid[39];
++	char uuid[SWAY_PLASMA_UUID_SIZE];
+ 	bool announced; // whether the clients know about it
+-	uint32_t changes; // plasma_toplevel_change, only used during an update
++
++	// Only used during an update
++	uint32_t changes; // plasma_toplevel_change
++	struct sway_plasma_desktop *old_desktop;
++
+ 	struct plasma_toplevel_state state; // what the clients know
+ 	struct wl_list resources; // plasma_toplevel_resource::link
+ 	struct wl_list link; // sway_plasma_window_management::toplevels
+@@ -111,6 +118,38 @@ static int64_t get_time_msec(void) {
+ 	return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+ }
+ 
++void sway_plasma_generate_uuid(char uuid[static SWAY_PLASMA_UUID_SIZE]) {
++	uint8_t b[16];
++	if (getrandom(b, sizeof(b), 0) != sizeof(b)) {
++		sway_log_errno(SWAY_ERROR, "getrandom failed");
++		// It must be unique, but not unpredictable
++		static uint64_t counter = 0;
++		int64_t values[2] = { get_time_msec(), ++counter };
++		memcpy(b, values, sizeof(b));
++	}
++	b[6] = (b[6] & 0x0f) | 0x40; // version 4
++	b[8] = (b[8] & 0x3f) | 0x80; // variant
++	snprintf(uuid, SWAY_PLASMA_UUID_SIZE, "{%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-"
++		"%02x%02x%02x%02x%02x%02x}", b[0], b[1], b[2], b[3], b[4], b[5], b[6],
++		b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]);
++}
++
++bool sway_plasma_update_string(char **dst, const char *src) {
++	size_t length = src ? strnlen(src, PLASMA_MAX_STRING) : 0;
++	if (length == PLASMA_MAX_STRING) {
++		// Don't cut a UTF-8 sequence
++		while (length > 0 && (src[length] & 0xc0) == 0x80) {
++			--length;
++		}
++	}
++	if (src ? *dst && strncmp(*dst, src, length) == 0 && !(*dst)[length] : !*dst) {
++		return false;
++	}
++	free(*dst);
++	*dst = src ? strndup(src, length) : NULL;
++	return true;
++}
++
+ /*
+  * Icons of X11 windows
+  *
+@@ -318,7 +357,8 @@ static uint32_t get_flags(struct sway_view *view) {
+ 	bool hidden = container_is_scratchpad_hidden(top);
+ 	bool fullscreen = container_is_fullscreen_or_child(con);
+ 
+-	uint32_t flags = STATE(CLOSEABLE) | STATE(FULLSCREENABLE);
++	uint32_t flags = STATE(CLOSEABLE) | STATE(FULLSCREENABLE) |
++		STATE(VIRTUAL_DESKTOP_CHANGEABLE);
+ 	if (is_active(view)) {
+ 		flags |= STATE(ACTIVE);
+ 	}
+@@ -362,22 +402,6 @@ static bool string_equal(const char *a, const char *b) {
+ 	return a && b ? strcmp(a, b) == 0 : a == b;
+ }
+ 
+-static uint32_t update_string(char **dst, const char *src, uint32_t change) {
+-	size_t length = src ? strnlen(src, PLASMA_MAX_STRING) : 0;
+-	if (length == PLASMA_MAX_STRING) {
+-		// Don't cut a UTF-8 sequence
+-		while (length > 0 && (src[length] & 0xc0) == 0x80) {
+-			--length;
+-		}
+-	}
+-	if (src ? *dst && strncmp(*dst, src, length) == 0 && !(*dst)[length] : !*dst) {
+-		return 0;
+-	}
+-	free(*dst);
+-	*dst = src ? strndup(src, length) : NULL;
+-	return change;
+-}
+-
+ /**
+  * Update what the clients should know, and return what has changed.
+  */
+@@ -390,11 +414,16 @@ static uint32_t toplevel_update_state(struct sway_plasma_toplevel *toplevel) {
+ 	if (!app_id) {
+ 		app_id = view_get_class(view);
+ 	}
+-	uint32_t changes =
+-		update_string(&state->title, view_get_title(view), CHANGE_TITLE) |
+-		update_string(&state->app_id, app_id, CHANGE_APP_ID) |
+-		update_string(&state->resource_name, view_get_instance(view),
+-			CHANGE_RESOURCE_NAME);
++	uint32_t changes = 0;
++	if (sway_plasma_update_string(&state->title, view_get_title(view))) {
++		changes |= CHANGE_TITLE;
++	}
++	if (sway_plasma_update_string(&state->app_id, app_id)) {
++		changes |= CHANGE_APP_ID;
++	}
++	if (sway_plasma_update_string(&state->resource_name, view_get_instance(view))) {
++		changes |= CHANGE_RESOURCE_NAME;
++	}
+ 
+ 	if (state->pid != view->pid) {
+ 		state->pid = view->pid;
+@@ -428,6 +457,18 @@ static uint32_t toplevel_update_state(struct sway_plasma_toplevel *toplevel) {
+ 		changes |= CHANGE_CLIENT_GEOMETRY;
+ 	}
+ 
++	// Clients see a window without a desktop on all of them. Besides sticky
++	// ones, these are the hidden windows in the scratchpad.
++	struct sway_workspace *workspace = con->pending.workspace;
++	struct sway_plasma_desktop *desktop =
++		workspace && !container_is_sticky_or_child(con) ?
++		workspace->plasma_desktop : NULL;
++	if (state->desktop != desktop) {
++		toplevel->old_desktop = state->desktop;
++		state->desktop = desktop;
++		changes |= CHANGE_DESKTOP;
++	}
++
+ 	struct sway_plasma_toplevel *parent = get_parent(view);
+ 	if (state->parent != parent) {
+ 		state->parent = parent;
+@@ -505,6 +546,18 @@ static void toplevel_send(struct plasma_toplevel_resource *target,
+ 	if (changes & CHANGE_ICON) {
+ 		toplevel_send_icon(toplevel, resource);
+ 	}
++	if (changes & CHANGE_DESKTOP && version >=
++			ORG_KDE_PLASMA_WINDOW_VIRTUAL_DESKTOP_ENTERED_SINCE_VERSION) {
++		// In this order, because it would be on all desktops in between
++		if (state->desktop) {
++			org_kde_plasma_window_send_virtual_desktop_entered(resource,
++				sway_plasma_desktop_get_id(state->desktop));
++		}
++		if (toplevel->old_desktop) {
++			org_kde_plasma_window_send_virtual_desktop_left(resource,
++				sway_plasma_desktop_get_id(toplevel->old_desktop));
++		}
++	}
+ 	if (changes & CHANGE_PARENT &&
+ 			version >= ORG_KDE_PLASMA_WINDOW_PARENT_WINDOW_SINCE_VERSION) {
+ 		toplevel_send_parent(target);
+@@ -701,6 +754,7 @@ static void update(struct sway_plasma_window_management *manager) {
+ 		manager->timer_armed = false;
+ 	}
+ 	manager->last_update = get_time_msec();
++	sway_plasma_virtual_desktops_begin_update();
+ 
+ 	// Clients expect that a window is deactivated before another one is
+ 	// activated. The task manager would show both as active otherwise.
+@@ -721,6 +775,7 @@ static void update(struct sway_plasma_window_management *manager) {
+ 			}
+ 		}
+ 		toplevel_send_changes(toplevel, CHANGE_ALL);
++		toplevel->old_desktop = NULL;
+ 	}
+ 
+ 	list_t *order = get_stacking_order();
+@@ -737,6 +792,11 @@ static void update(struct sway_plasma_window_management *manager) {
+ 			send_stacking_order(manager, resource);
+ 		}
+ 	}
++	sway_plasma_virtual_desktops_finish_update();
++}
++
++void sway_plasma_window_management_update(void) {
++	update(server.plasma_window_management);
+ }
+ 
+ static void handle_idle(void *data) {
+@@ -756,7 +816,8 @@ void sway_plasma_window_management_schedule_update(void) {
+ 	struct sway_plasma_window_management *manager =
+ 		server.plasma_window_management;
+ 	if (!manager || manager->idle || manager->timer_armed ||
+-			wl_list_empty(&manager->resources)) {
++			(wl_list_empty(&manager->resources) &&
++			wl_list_empty(&server.plasma_virtual_desktops->resources))) {
+ 		return;
+ 	}
+ 	int64_t elapsed = get_time_msec() - manager->last_update;
+@@ -832,6 +893,38 @@ static void set_floating(struct sway_view *view, bool enable) {
+ 	}
+ }
+ 
++static void set_sticky(struct sway_view *view, bool enable) {
++	struct sway_container *top = container_toplevel_ancestor(view->container);
++	if (enable && (!container_is_floating(top) ||
++			container_is_scratchpad_hidden(top))) {
++		return;
++	}
++	top->is_sticky = enable;
++	sway_plasma_window_management_schedule_update();
++}
++
++/**
++ * Move a view to another workspace, without following it.
++ */
++static void move_to_workspace(struct sway_view *view,
++		struct sway_workspace *workspace) {
++	struct sway_container *con = view->container;
++	if (container_is_floating_or_child(con)) {
++		con = container_toplevel_ancestor(con);
++	}
++	set_sticky(view, false);
++	if (con->pending.workspace == workspace ||
++			(container_is_fullscreen_or_child(con) &&
++			con->pending.fullscreen_mode != FULLSCREEN_WORKSPACE)) {
++		return;
++	}
++	struct sway_seat *seat = input_manager_current_seat();
++	struct sway_container *sibling =
++		seat_get_focus_inactive_tiling(seat, workspace);
++	free_cmd_results(container_move_to_node(con,
++		sibling ? &sibling->node : &workspace->node, seat));
++}
++
+ static void set_no_border(struct sway_view *view, bool enable) {
+ 	struct sway_container *con = view->container;
+ 	if ((con->pending.border == B_NONE) == enable) {
+@@ -873,6 +966,9 @@ static void toplevel_handle_set_state(struct wl_client *client,
+ 	if (flags & STATE(NO_BORDER)) {
+ 		set_no_border(view, state & STATE(NO_BORDER));
+ 	}
++	if (flags & STATE(ON_ALL_DESKTOPS)) {
++		set_sticky(view, state & STATE(ON_ALL_DESKTOPS));
++	}
+ 	if (flags & state & STATE(ACTIVE)) {
+ 		activate_view(view);
+ 	}
+@@ -979,17 +1075,47 @@ static void toplevel_handle_get_icon(struct wl_client *client,
+ 
+ static void toplevel_handle_request_enter_virtual_desktop(
+ 		struct wl_client *client, struct wl_resource *resource, const char *id) {
+-	// There are no virtual desktops
++	struct sway_view *view = view_from_resource(resource);
++	struct sway_workspace *workspace = sway_plasma_desktop_get_workspace(id);
++	if (view && workspace) {
++		move_to_workspace(view, workspace);
++		transaction_commit_dirty();
++	}
+ }
+ 
+ static void toplevel_handle_request_enter_new_virtual_desktop(
+ 		struct wl_client *client, struct wl_resource *resource) {
+-	// There are no virtual desktops
++	struct sway_view *view = view_from_resource(resource);
++	struct sway_workspace *focused =
++		seat_get_focused_workspace(input_manager_current_seat());
++	struct sway_workspace *current =
++		view ? view->container->pending.workspace : NULL;
++	struct sway_output *output = current ? current->output :
++		focused ? focused->output : NULL;
++	if (!view || !output || !output->enabled) {
++		return;
++	}
++	char *name = workspace_next_name(output->wlr_output->name);
++	struct sway_workspace *workspace = name ? workspace_create(output, name) : NULL;
++	free(name);
++	if (workspace) {
++		move_to_workspace(view, workspace);
++		workspace_consider_destroy(workspace); // if that has failed
++	}
++	transaction_commit_dirty();
+ }
+ 
+ static void toplevel_handle_request_leave_virtual_desktop(
+ 		struct wl_client *client, struct wl_resource *resource, const char *id) {
+-	// There are no virtual desktops
++	// Clients move a window by entering the new desktop first, so this one is
++	// different then. Leaving the only desktop means to be on all of them,
++	// which only floating windows can do.
++	struct sway_view *view = view_from_resource(resource);
++	struct sway_workspace *workspace = sway_plasma_desktop_get_workspace(id);
++	if (view && workspace && workspace == view->container->pending.workspace) {
++		set_sticky(view, true);
++		transaction_commit_dirty();
++	}
+ }
+ 
+ static void toplevel_handle_request_enter_activity(struct wl_client *client,
+@@ -1058,22 +1184,6 @@ static void toplevel_handle_resource_destroy(struct wl_resource *resource) {
+  * Toplevels
+  */
+ 
+-static void generate_uuid(char uuid[static 39]) {
+-	uint8_t b[16];
+-	if (getrandom(b, sizeof(b), 0) != sizeof(b)) {
+-		sway_log_errno(SWAY_ERROR, "getrandom failed");
+-		// It must be unique, but not unpredictable
+-		static uint64_t counter = 0;
+-		int64_t values[2] = { get_time_msec(), ++counter };
+-		memcpy(b, values, sizeof(b));
+-	}
+-	b[6] = (b[6] & 0x0f) | 0x40; // version 4
+-	b[8] = (b[8] & 0x3f) | 0x80; // variant
+-	snprintf(uuid, 39, "{%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-"
+-		"%02x%02x%02x%02x%02x%02x}", b[0], b[1], b[2], b[3], b[4], b[5], b[6],
+-		b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]);
+-}
+-
+ static void handle_set_parent(struct wl_listener *listener, void *data) {
+ 	sway_plasma_window_management_schedule_update();
+ }
+@@ -1105,7 +1215,7 @@ struct sway_plasma_toplevel *sway_plasma_toplevel_create(struct sway_view *view)
+ 	}
+ 	toplevel->view = view;
+ 	toplevel->id = ++manager->last_id;
+-	generate_uuid(toplevel->uuid);
++	sway_plasma_generate_uuid(toplevel->uuid);
+ 	wl_list_init(&toplevel->resources);
+ 	wl_list_insert(manager->toplevels.prev, &toplevel->link);
+ 
+diff --git a/sway/meson.build b/sway/meson.build
+index 65eceec..31f0fcd 100644
+--- a/sway/meson.build
++++ b/sway/meson.build
+@@ -20,6 +20,7 @@ sway_sources = files(
+ 	'desktop/layer_shell.c',
+ 	'desktop/output.c',
+ 	'desktop/plasma_shell.c',
++	'desktop/plasma_virtual_desktop.c',
+ 	'desktop/plasma_window_management.c',
+ 	'desktop/tearing.c',
+ 	'desktop/transaction.c',
+diff --git a/sway/server.c b/sway/server.c
+index 0596fe0..364c931 100644
+--- a/sway/server.c
++++ b/sway/server.c
+@@ -60,6 +60,7 @@
+ #include "sway/desktop/idle_inhibit_v1.h"
+ #include "sway/desktop/kde_output_order_v1.h"
+ #include "sway/desktop/plasma_shell.h"
++#include "sway/desktop/plasma_virtual_desktop.h"
+ #include "sway/desktop/plasma_window_management.h"
+ #include "sway/input/input-manager.h"
+ #include "sway/output.h"
+@@ -133,7 +134,8 @@ static bool is_privileged(const struct wl_global *global) {
+ 		global == server.workspace_manager_v1->global ||
+ 		global == server.kde_output_order_v1->global ||
+ 		global == server.plasma_shell->global ||
+-		global == server.plasma_window_management->global;
++		global == server.plasma_window_management->global ||
++		global == server.plasma_virtual_desktops->global;
+ }
+ 
+ static bool filter_global(const struct wl_client *client,
+@@ -599,6 +601,13 @@ bool server_init(struct sway_server *server) {
+ 		return false;
+ 	}
+ 
++	server->plasma_virtual_desktops =
++		sway_plasma_virtual_desktop_management_create(server->wl_display);
++	if (!server->plasma_virtual_desktops) {
++		sway_log(SWAY_ERROR, "Failed to create the Plasma virtual desktops");
++		return false;
++	}
++
+ 	struct wlr_xdg_foreign_registry *foreign_registry =
+ 		wlr_xdg_foreign_registry_create(server->wl_display);
+ 	if (!foreign_registry) {
+diff --git a/sway/tree/output.c b/sway/tree/output.c
+index 1aa996d..eb9959e 100644
+--- a/sway/tree/output.c
++++ b/sway/tree/output.c
+@@ -5,6 +5,7 @@
+ #include <wlr/types/wlr_ext_workspace_v1.h>
+ #include "sway/desktop/kde_output_order_v1.h"
+ #include "sway/tree/workspace.h"
++#include "sway/desktop/plasma_virtual_desktop.h"
+ #include "sway/ipc-server.h"
+ #include "sway/layers.h"
+ #include "sway/output.h"
+@@ -299,6 +300,7 @@ void output_disable(struct sway_output *output) {
+ 	destroy_layers(output);
+ 	output_evacuate(output);
+ 	sway_ext_workspace_output_disable(output);
++	sway_plasma_virtual_desktops_handle_output_disable(output);
+ }
+ 
+ void output_begin_destroy(struct sway_output *output) {
+diff --git a/sway/tree/workspace.c b/sway/tree/workspace.c
+index 9d78d70..42ee594 100644
+--- a/sway/tree/workspace.c
++++ b/sway/tree/workspace.c
+@@ -9,6 +9,7 @@
+ #include "log.h"
+ #include "stringop.h"
+ #include "sway/desktop/transaction.h"
++#include "sway/desktop/plasma_virtual_desktop.h"
+ #include "sway/input/input-manager.h"
+ #include "sway/input/cursor.h"
+ #include "sway/input/seat.h"
+@@ -303,6 +304,7 @@ void workspace_begin_destroy(struct sway_workspace *workspace) {
+ 
+ 	wlr_ext_workspace_handle_v1_destroy(workspace->ext_workspace);
+ 	workspace->ext_workspace = NULL;
++	sway_plasma_virtual_desktops_handle_workspace_destroy(workspace);
+ 
+ 	if (workspace->output) {
+ 		workspace_detach(workspace);

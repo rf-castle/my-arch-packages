@@ -1,0 +1,89 @@
+diff --git a/include/sway/layers.h b/include/sway/layers.h
+index e257da0..9e60aa5 100644
+--- a/include/sway/layers.h
++++ b/include/sway/layers.h
+@@ -13,6 +13,7 @@ struct sway_layer_surface {
+ 	struct wl_listener new_popup;
+ 
+ 	bool mapped;
++	struct wl_event_source *frame_timer; // only for the background layer
+ 
+ 	struct wlr_scene_tree *popups;
+ 	struct sway_popup_desc desc;
+diff --git a/sway/desktop/layer_shell.c b/sway/desktop/layer_shell.c
+index c8f4859..262c561 100644
+--- a/sway/desktop/layer_shell.c
++++ b/sway/desktop/layer_shell.c
+@@ -1,6 +1,7 @@
+ #include <stdbool.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <time.h>
+ #include <wayland-server-core.h>
+ #include <wlr/types/wlr_fractional_scale_v1.h>
+ #include <wlr/types/wlr_layer_shell_v1.h>
+@@ -20,6 +21,8 @@
+ #include "sway/tree/arrange.h"
+ #include "sway/tree/workspace.h"
+ 
++#define HIDDEN_FRAME_INTERVAL 100 // ms
++
+ struct wlr_layer_surface_v1 *toplevel_layer_surface_from_surface(
+ 		struct wlr_surface *surface) {
+ 	struct wlr_layer_surface_v1 *layer;
+@@ -223,6 +226,9 @@ static void handle_node_destroy(struct wl_listener *listener, void *data) {
+ 	// destroy the scene descriptor straight away if it exists, otherwise
+ 	// we will try to reflow still considering the destroyed node.
+ 	scene_descriptor_destroy(&layer->tree->node, SWAY_SCENE_DESC_LAYER_SHELL);
++	if (layer->frame_timer) {
++		wl_event_source_remove(layer->frame_timer);
++	}
+ 
+ 	// Determine if this layer is being used by an exclusive client. If it is,
+ 	// try and find another layer owned by this client to pass focus to.
+@@ -256,6 +262,37 @@ static void handle_node_destroy(struct wl_listener *listener, void *data) {
+ 	free(layer);
+ }
+ 
++/**
++ * A surface which is completely covered isn't on any output, so it never gets
++ * its frame callbacks. Clients may need to draw their background before they go
++ * on, e.g. plasmashell only creates its panels after that.
++ */
++static int handle_frame_timer(void *data) {
++	struct sway_layer_surface *layer = data;
++	struct wlr_surface *surface = layer->layer_surface->surface;
++	if (surface->mapped && wl_list_empty(&surface->current_outputs)) {
++		struct timespec now;
++		clock_gettime(CLOCK_MONOTONIC, &now);
++		wlr_surface_send_frame_done(surface, &now);
++	}
++	return 0;
++}
++
++static void schedule_hidden_frame(struct sway_layer_surface *layer) {
++	struct wlr_layer_surface_v1 *layer_surface = layer->layer_surface;
++	if (layer_surface->current.layer != ZWLR_LAYER_SHELL_V1_LAYER_BACKGROUND ||
++			wl_list_empty(&layer_surface->surface->current.frame_callback_list)) {
++		return;
++	}
++	if (!layer->frame_timer) {
++		layer->frame_timer = wl_event_loop_add_timer(server.wl_event_loop,
++			handle_frame_timer, layer);
++	}
++	if (layer->frame_timer) {
++		wl_event_source_timer_update(layer->frame_timer, HIDDEN_FRAME_INTERVAL);
++	}
++}
++
+ static void handle_surface_commit(struct wl_listener *listener, void *data) {
+ 	struct sway_layer_surface *surface =
+ 		wl_container_of(listener, surface, surface_commit);
+@@ -274,6 +311,7 @@ static void handle_surface_commit(struct wl_listener *listener, void *data) {
+ 		arrange_layers(surface->output);
+ 		transaction_commit_dirty();
+ 	}
++	schedule_hidden_frame(surface);
+ }
+ 
+ static void handle_map(struct wl_listener *listener, void *data) {

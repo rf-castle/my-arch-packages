@@ -1,0 +1,2024 @@
+diff --git a/include/sway/desktop/plasma_shell.h b/include/sway/desktop/plasma_shell.h
+new file mode 100644
+index 0000000..cb8e213
+--- /dev/null
++++ b/include/sway/desktop/plasma_shell.h
+@@ -0,0 +1,136 @@
++#ifndef _SWAY_DESKTOP_PLASMA_SHELL_H
++#define _SWAY_DESKTOP_PLASMA_SHELL_H
++#include <stdbool.h>
++#include <stdint.h>
++#include <wayland-server-core.h>
++#include <wlr/types/wlr_scene.h>
++#include <wlr/types/wlr_xdg_shell.h>
++#include <wlr/util/box.h>
++#include <wlr/util/edges.h>
++#include "sway/tree/view.h"
++
++struct sway_seat;
++
++/**
++ * org_kde_plasma_shell: lets plasmashell choose the position and the role of
++ * its popups, notifications, on-screen displays and tooltips.
++ *
++ * These are xdg_toplevels, but they are not put into the container tree. They
++ * are "Plasma windows", which work like unmanaged Xwayland surfaces: no
++ * workspace, no criteria and no IPC. The sway_view of such a toplevel exists,
++ * but stays unmapped.
++ */
++struct sway_plasma_shell {
++	struct wl_global *global;
++	struct wl_list windows; // sway_plasma_window::link
++
++	struct wl_listener layout_change;
++	struct wl_listener layout_destroy;
++	struct wl_listener display_destroy;
++};
++
++enum sway_plasma_placement {
++	PLASMA_PLACEMENT_AUTO, // x and y are a point on the output to use
++	PLASMA_PLACEMENT_CURSOR, // x and y are where the cursor was
++	PLASMA_PLACEMENT_POSITION, // x and y were requested by the client
++};
++
++struct sway_plasma_window {
++	struct sway_xdg_shell_view *xdg_shell_view;
++	struct wlr_xdg_toplevel *toplevel;
++	uint32_t role; // enum org_kde_plasma_surface_role
++	bool takes_focus;
++	bool refocus_view; // whether a view had the focus before this window
++
++	enum sway_plasma_placement placement;
++	int x, y; // layout coordinates
++	int width, height; // last known size of the window geometry
++	enum wlr_edges resize_edges; // WLR_EDGE_NONE if not being resized
++
++	struct wlr_scene_tree *tree;
++	struct wlr_scene_tree *popups;
++	struct sway_popup_desc popup_desc;
++
++	struct {
++		struct wl_signal unmap;
++	} events;
++
++	struct wl_listener new_popup;
++	struct wl_listener request_maximize;
++	struct wl_listener request_fullscreen;
++	struct wl_listener request_resize;
++
++	struct wl_list link; // sway_plasma_shell::windows
++};
++
++struct sway_plasma_shell *sway_plasma_shell_create(struct wl_display *display);
++
++/**
++ * Whether the client asked for this toplevel to be a Plasma window.
++ */
++bool sway_plasma_shell_wants_toplevel(struct wlr_xdg_toplevel *toplevel);
++
++/**
++ * Tell the client which scale to use for its first buffer.
++ */
++void sway_plasma_shell_send_initial_scale(struct wlr_xdg_toplevel *toplevel);
++
++/**
++ * Show a mapped toplevel as a Plasma window. Returns NULL on failure.
++ */
++struct sway_plasma_window *sway_plasma_window_create(
++	struct sway_xdg_shell_view *xdg_shell_view);
++
++/**
++ * Hide a Plasma window and give the keyboard focus back.
++ */
++void sway_plasma_window_destroy(struct sway_plasma_window *window);
++
++void sway_plasma_window_handle_commit(struct sway_plasma_window *window);
++
++/**
++ * Get the Plasma window a surface, subsurface or popup belongs to, if any.
++ */
++struct sway_plasma_window *sway_plasma_window_from_surface(
++	struct wlr_surface *surface);
++
++/**
++ * Give a Plasma window the keyboard focus, if it accepts it.
++ */
++void sway_plasma_window_focus(struct sway_plasma_window *window,
++	struct sway_seat *seat);
++
++/**
++ * Whether this is a popup which closes when it loses the focus.
++ */
++bool sway_plasma_window_is_popup(struct sway_plasma_window *window);
++
++/**
++ * Must be called when the keyboard focus of a seat changes.
++ */
++void sway_plasma_shell_handle_focus_change(struct wlr_surface *old_surface,
++	struct wlr_surface *new_surface);
++
++/**
++ * Get the Plasma window which has the keyboard focus, if any.
++ */
++struct sway_plasma_window *sway_plasma_shell_get_focus(struct sway_seat *seat);
++
++/**
++ * Must be called before the keyboard focus moves to a surface, or to nothing.
++ * Closes the menus of the focused Plasma window, whose grab would otherwise
++ * keep the focus where it is.
++ */
++void sway_plasma_shell_end_grab(struct sway_seat *seat,
++	struct wlr_surface *new_surface);
++
++/**
++ * Take the keyboard focus from the focused Plasma window, if any, and give it
++ * back to the node which had it before.
++ */
++void sway_plasma_shell_unfocus(struct sway_seat *seat);
++
++void seatop_begin_resize_plasma_window(struct sway_seat *seat,
++	struct sway_plasma_window *window, enum wlr_edges edges);
++
++#endif
+diff --git a/include/sway/input/seat.h b/include/sway/input/seat.h
+index 428f967..f68a844 100644
+--- a/include/sway/input/seat.h
++++ b/include/sway/input/seat.h
+@@ -119,6 +119,7 @@ struct sway_seat {
+ 	struct sway_input_method_relay im_relay;
+ 
+ 	struct wl_listener focus_destroy;
++	struct wl_listener keyboard_focus_change;
+ 	struct wl_listener new_node;
+ 	struct wl_listener request_start_drag;
+ 	struct wl_listener start_drag;
+diff --git a/include/sway/scene_descriptor.h b/include/sway/scene_descriptor.h
+index 2649d7c..bffb1af 100644
+--- a/include/sway/scene_descriptor.h
++++ b/include/sway/scene_descriptor.h
+@@ -18,6 +18,7 @@ enum sway_scene_descriptor_type {
+ 	SWAY_SCENE_DESC_LAYER_SHELL,
+ 	SWAY_SCENE_DESC_XWAYLAND_UNMANAGED,
+ 	SWAY_SCENE_DESC_POPUP,
++	SWAY_SCENE_DESC_PLASMA_WINDOW,
+ 	SWAY_SCENE_DESC_DRAG_ICON,
+ };
+ 
+diff --git a/include/sway/server.h b/include/sway/server.h
+index ca6e61c..a9bedd1 100644
+--- a/include/sway/server.h
++++ b/include/sway/server.h
+@@ -131,6 +131,7 @@ struct sway_server {
+ 	struct wl_listener workspace_manager_v1_commit;
+ 
+ 	struct sway_kde_output_order_v1 *kde_output_order_v1;
++	struct sway_plasma_shell *plasma_shell;
+ 
+ 	struct wl_list pending_launcher_ctxs; // launcher_ctx::link
+ 
+diff --git a/include/sway/tree/root.h b/include/sway/tree/root.h
+index 10d9ea9..a89f290 100644
+--- a/include/sway/tree/root.h
++++ b/include/sway/tree/root.h
+@@ -43,11 +43,16 @@ struct sway_root {
+ 		struct wlr_scene_tree *tiling;
+ 		struct wlr_scene_tree *floating;
+ 		struct wlr_scene_tree *shell_top;
++		struct wlr_scene_tree *plasma_notification;
+ 		struct wlr_scene_tree *fullscreen;
+ 		struct wlr_scene_tree *fullscreen_global;
+ #if WLR_HAS_XWAYLAND
+ 		struct wlr_scene_tree *unmanaged;
+ #endif
++		struct wlr_scene_tree *plasma_popup;
++		struct wlr_scene_tree *plasma_tooltip;
++		struct wlr_scene_tree *plasma_critical;
++		struct wlr_scene_tree *plasma_osd;
+ 		struct wlr_scene_tree *shell_overlay;
+ 		struct wlr_scene_tree *popup;
+ 		struct wlr_scene_tree *seat;
+diff --git a/include/sway/tree/view.h b/include/sway/tree/view.h
+index 26148a9..a6137c4 100644
+--- a/include/sway/tree/view.h
++++ b/include/sway/tree/view.h
+@@ -128,9 +128,14 @@ struct sway_view {
+ 	enum wp_tearing_control_v1_presentation_hint tearing_hint;
+ };
+ 
++struct sway_plasma_window;
++
+ struct sway_xdg_shell_view {
+ 	struct sway_view view;
+ 
++	// If set, the toplevel is shown as a Plasma window and the view is unmapped
++	struct sway_plasma_window *plasma_window;
++
+ 	struct wlr_scene_tree *image_capture_tree;
+ 	char *tag;
+ 
+@@ -322,6 +327,11 @@ void view_unmap(struct sway_view *view);
+ void view_update_size(struct sway_view *view);
+ void view_center_and_clip_surface(struct sway_view *view);
+ 
++/**
++ * Unmap a mapped view and map it again, to turn it into a Plasma window.
++ */
++void xdg_shell_view_remap(struct sway_xdg_shell_view *xdg_shell_view);
++
+ struct sway_view *view_from_wlr_xdg_surface(
+ 	struct wlr_xdg_surface *xdg_surface);
+ #if WLR_HAS_XWAYLAND
+diff --git a/protocols/meson.build b/protocols/meson.build
+index 90bc702..112bf97 100644
+--- a/protocols/meson.build
++++ b/protocols/meson.build
+@@ -12,6 +12,7 @@ protocols = [
+ 	wl_protocol_dir / 'staging/cursor-shape/cursor-shape-v1.xml',
+ 	wl_protocol_dir / 'unstable/xdg-output/xdg-output-unstable-v1.xml',
+ 	'kde-output-order-v1.xml',
++	'plasma-shell.xml',
+ 	'wlr-layer-shell-unstable-v1.xml',
+ 	'wlr-output-power-management-unstable-v1.xml',
+ ]
+diff --git a/protocols/plasma-shell.xml b/protocols/plasma-shell.xml
+new file mode 100644
+index 0000000..baca1af
+--- /dev/null
++++ b/protocols/plasma-shell.xml
+@@ -0,0 +1,308 @@
++<?xml version="1.0" encoding="UTF-8"?>
++<protocol name="plasma_shell">
++  <copyright><![CDATA[
++    SPDX-FileCopyrightText: 2013-2014 Pier Luigi Fiorini
++
++    SPDX-License-Identifier: LGPL-2.1-or-later
++  ]]></copyright>
++
++  <interface name="org_kde_plasma_shell" version="8">
++    <description summary="create shell windows and helpers">
++      This interface is used by KF5 powered Wayland shells to communicate with
++      the compositor and can only be bound one time.
++
++      Warning! The protocol described in this file is a desktop environment
++      implementation detail. Regular clients must not use this protocol.
++      Backward incompatible changes may be added without bumping the major
++      version of the extension.
++    </description>
++
++    <!-- Surfaces -->
++
++    <request name="get_surface">
++      <description summary="create a shell surface from a surface">
++	Create a shell surface for an existing surface.
++
++	Only one shell surface can be associated with a given
++	surface.
++      </description>
++      <arg name="id" type="new_id" interface="org_kde_plasma_surface"/>
++      <arg name="surface" type="object" interface="wl_surface"/>
++    </request>
++  </interface>
++
++  <interface name="org_kde_plasma_surface" version="8">
++    <description summary="metadata interface">
++      An interface that may be implemented by a wl_surface, for
++      implementations that provide the shell user interface.
++
++      It provides requests to set surface roles, assign an output
++      or set the position in output coordinates.
++
++      On the server side the object is automatically destroyed when
++      the related wl_surface is destroyed.  On client side,
++      org_kde_plasma_surface.destroy() must be called before
++      destroying the wl_surface object.
++    </description>
++
++    <!-- Destructor -->
++
++    <request name="destroy" type="destructor">
++      <description summary="remove org_kde_plasma_surface interface">
++        The org_kde_plasma_surface interface is removed from the
++        wl_surface object that was turned into a shell surface with the
++        org_kde_plasma_shell.get_surface request.
++        The shell surface role is lost and wl_surface is unmapped.
++      </description>
++    </request>
++
++    <!-- Output and position -->
++
++    <request name="set_output">
++      <description summary="assign an output to this shell surface">
++        Assign an output to this shell surface.
++        The compositor will use this information to set the position
++        when org_kde_plasma_surface.set_position request is
++        called.
++      </description>
++      <arg name="output" type="object" interface="wl_output"/>
++    </request>
++
++    <request name="set_position">
++      <description summary="change the shell surface position">
++        Move the surface to new coordinates.
++
++        Coordinates are global, for example 50,50 for a 1920,0+1920x1080 output
++        is 1970,50 in global coordinates space.
++
++        Use org_kde_plasma_surface.set_output to assign an output
++        to this surface.
++      </description>
++      <arg name="x" type="int" summary="x coordinate in global space"/>
++      <arg name="y" type="int" summary="y coordinate in global space"/>
++    </request>
++
++    <!-- Role -->
++
++    <enum name="role">
++      <entry name="normal" value="0"/>
++      <entry name="desktop" value="1"/>
++      <entry name="panel" value="2"/>
++      <entry name="onscreendisplay" value="3"/>
++      <entry name="notification" value="4"/>
++      <entry name="tooltip" value="5"/>
++      <entry name="criticalnotification" value="6" since="6"/>
++      <entry name="appletpopup" value="7" since="8"/>
++    </enum>
++
++    <request name="set_role">
++      <description summary="assign a role to this surface">
++        Assign a role to a shell surface.
++
++        The compositor handles surfaces depending on their role.
++        See the explanation below.
++
++        This request fails if the surface already has a role, this means
++        the surface role may be assigned only once.
++
++        == Surfaces with splash role ==
++
++        Splash surfaces are placed above every other surface during the
++        shell startup phase.
++
++        The surfaces are placed according to the output coordinates.
++        No size is imposed to those surfaces, the shell has to resize
++        them according to output size.
++
++        These surfaces are meant to hide the desktop during the startup
++        phase so that the user will always see a ready to work desktop.
++
++        A shell might not create splash surfaces if the compositor reveals
++        the desktop in an alternative fashion, for example with a fade
++        in effect.
++
++        That depends on how much time the desktop usually need to prepare
++        the workspace or specific design decisions.
++        This specification doesn't impose any particular design.
++
++        When the startup phase is finished, the shell will send the
++        org_kde_plasma.desktop_ready request to the compositor.
++
++        == Surfaces with desktop role ==
++
++        Desktop surfaces are placed below all other surfaces and are used
++        to show the actual desktop view with icons, search results or
++        controls the user will interact with. What to show depends on the
++        shell implementation.
++
++        The surfaces are placed according to the output coordinates.
++        No size is imposed to those surfaces, the shell has to resize
++        them according to output size.
++
++        Only one surface per output can have the desktop role.
++
++        == Surfaces with dashboard role ==
++
++        Dashboard surfaces are placed above desktop surfaces and are used to
++        show additional widgets and controls.
++
++        The surfaces are placed according to the output coordinates.
++        No size is imposed to those surfaces, the shell has to resize
++        them according to output size.
++
++        Only one surface per output can have the dashboard role.
++
++        == Surfaces with config role ==
++
++        A configuration surface is shown when the user wants to configure
++        panel or desktop views.
++
++        Only one surface per output can have the config role.
++
++        TODO: This should grab the input like popup menus, right?
++
++        == Surfaces with overlay role ==
++
++        Overlays are special surfaces that shows for a limited amount
++        of time.  Such surfaces are useful to display things like volume,
++        brightness and status changes.
++
++        Compositors may decide to show those surfaces in a layer above
++        all surfaces, even full screen ones if so is desired.
++
++        == Surfaces with notification role ==
++
++        Notification surfaces display informative content for a limited
++        amount of time.  The compositor may decide to show them in a corner
++        depending on the configuration.
++
++        These surfaces are shown in a layer above all other surfaces except
++        for full screen ones.
++
++        == Surfaces with lock role ==
++
++        The lock surface is shown by the compositor when the session is
++        locked, users interact with it to unlock the session.
++
++        Compositors should move lock surfaces to 0,0 in output
++        coordinates space and hide all other surfaces for security sake.
++        For the same reason it is recommended that clients make the
++        lock surface as big as the screen.
++
++        Only one surface per output can have the lock role.
++      </description>
++      <arg name="role" type="uint"/>
++    </request>
++
++    <!-- Flags -->
++
++    <enum name="panel_behavior">
++      <description summary="Behavior for panel surface">
++      </description>
++      <entry name="always_visible" value="1">
++        <description summary="normal panel visibility">
++          The panel is on top of other surfaces, windows cannot cover (full screen
++          windows excluded).
++        </description>
++      </entry>
++      <entry name="auto_hide" value="2">
++        <description summary="hide automatically">
++          The panel is hidden automatically and restored when the mouse is over.
++        </description>
++      </entry>
++      <entry name="windows_can_cover" value="3">
++        <description summary="windows can cover">
++          Windows can cover the panel.
++        </description>
++      </entry>
++      <entry name="windows_go_below" value="4">
++        <description summary="windows go below">
++          Maximized windows take the whole screen space but the panel is above
++          the windows.
++        </description>
++      </entry>
++    </enum>
++
++    <request name="set_panel_behavior">
++      <description summary="set or unset the panel ">
++        Set flags bitmask as described by the flag enum.
++        Pass 0 to unset any flag, the surface will adjust its behavior to
++        the default.
++
++        Deprecated in Plasma 6. Setting this flag will have no effect. Applications should use layer shell where appropriate.
++      </description>
++      <arg name="flag" type="uint" summary="panel_behavior enum value"/>
++    </request>
++
++    <!-- Skip taskbar-->
++    <request name="set_skip_taskbar" since="2">
++      <description summary="make the window skip the taskbar">
++        Setting this bit to the window, will make it say it prefers to not be listed in the taskbar. Taskbar implementations may or may not follow this hint.
++      </description>
++      <arg name="skip" type="uint" summary="Boolean value that sets whether to skip the taskbar"/>
++    </request>
++
++    <enum name="error" since="4">
++        <entry name="panel_not_auto_hide" value="0"
++               summary="Request panel_auto_hide performed on a surface which does not correspond to an auto-hide panel."/>
++    </enum>
++
++    <request name="panel_auto_hide_hide" since="4">
++        <description summary="Hide the auto-hiding panel">
++            A panel surface with panel_behavior auto_hide can perform this request to hide the panel
++            on a screen edge without unmapping it. The compositor informs the client about the panel
++            being hidden with the event auto_hidden_panel_hidden.
++
++            The compositor will restore the visibility state of the
++            surface when the pointer touches the screen edge the panel borders. Once the compositor restores
++            the visibility the event auto_hidden_panel_shown will be sent. This event will also be sent
++            if the compositor is unable to hide the panel.
++
++            The client can also request to show the panel again with the request panel_auto_hide_show.
++        </description>
++    </request>
++
++    <request name="panel_auto_hide_show" since="4">
++        <description summary="Show the auto-hiding panel">
++            A panel surface with panel_behavior auto_hide can perform this request to show the panel
++            again which got hidden with panel_auto_hide_hide.
++        </description>
++    </request>
++
++    <request name="set_panel_takes_focus" since="4">
++      <description summary="Whether a panel takes focus">
++          By default various org_kde_plasma_surface roles do not take focus and cannot be
++          activated. With this request the compositor can be instructed to pass focus also to this
++          org_kde_plasma_surface.
++      </description>
++      <arg name="takes_focus" type="uint" summary="Boolean value that sets whether the panel takes focus"/>
++    </request>
++
++    <event name="auto_hidden_panel_hidden" since="4">
++        <description summary="Auto-hiding panel is hidden">
++            An auto-hiding panel got hidden by the compositor.
++        </description>
++    </event>
++
++    <event name="auto_hidden_panel_shown" since="4">
++        <description summary="Auto-hiding panel is shown">
++            An auto-hiding panel got shown by the compositor.
++        </description>
++    </event>
++
++    <!-- Skip switcher -->
++    <request name="set_skip_switcher" since="5">
++        <description summary="make the window not appear in a switcher">
++          Setting this bit will indicate that the window prefers not to be listed in a switcher.
++        </description>
++        <arg name="skip" type="uint" summary="Boolean value that sets whether to skip the window switcher."/>
++     </request>
++
++    <request name="open_under_cursor" since="7">
++      <description summary="open under cursor">
++        Request the initial position of this surface to be under the current
++        cursor position. Has to be called before attaching any buffer to this surface.
++      </description>
++    </request>
++  </interface>
++</protocol>
+diff --git a/sway/desktop/plasma_shell.c b/sway/desktop/plasma_shell.c
+new file mode 100644
+index 0000000..dd677b1
+--- /dev/null
++++ b/sway/desktop/plasma_shell.c
+@@ -0,0 +1,902 @@
++#include <inttypes.h>
++#include <math.h>
++#include <stdlib.h>
++#include <wayland-server-core.h>
++#include <wlr/types/wlr_compositor.h>
++#include <wlr/types/wlr_cursor.h>
++#include <wlr/types/wlr_fractional_scale_v1.h>
++#include <wlr/types/wlr_output.h>
++#include <wlr/types/wlr_output_layout.h>
++#include <wlr/types/wlr_scene.h>
++#include <wlr/types/wlr_seat.h>
++#include <wlr/types/wlr_subcompositor.h>
++#include <wlr/types/wlr_xdg_shell.h>
++#include <wlr/util/addon.h>
++#include "log.h"
++#include "plasma-shell-protocol.h"
++#include "sway/desktop/plasma_shell.h"
++#include "sway/desktop/transaction.h"
++#include "sway/input/cursor.h"
++#include "sway/input/input-manager.h"
++#include "sway/input/seat.h"
++#include "sway/output.h"
++#include "sway/scene_descriptor.h"
++#include "sway/server.h"
++#include "sway/tree/arrange.h"
++#include "sway/tree/root.h"
++#include "sway/tree/view.h"
++#include "sway/tree/workspace.h"
++
++#define PLASMA_SHELL_VERSION 8
++
++struct plasma_surface_state {
++	bool has_position;
++	int32_t x, y;
++};
++
++/**
++ * What a client requested with an org_kde_plasma_surface.
++ */
++struct plasma_surface {
++	struct wl_resource *resource;
++	struct wlr_surface *surface;
++
++	// The position is applied on wl_surface.commit, everything else at once
++	struct wlr_surface_synced synced;
++	struct plasma_surface_state pending, current;
++	struct plasma_surface_state applied; // last position given to the window
++
++	uint32_t role; // enum org_kde_plasma_surface_role
++	bool takes_focus;
++	bool open_under_cursor;
++
++	struct wlr_addon addon; // wlr_surface::addons
++};
++
++struct plasma_popup {
++	struct sway_plasma_window *window;
++	struct wlr_xdg_popup *wlr_popup;
++	struct wlr_scene_tree *tree;
++
++	struct wl_listener commit;
++	struct wl_listener new_popup;
++	struct wl_listener reposition;
++	struct wl_listener destroy;
++};
++
++/*
++ * Plasma surfaces
++ */
++
++static const struct wlr_surface_synced_impl plasma_surface_synced_impl = {
++	.state_size = sizeof(struct plasma_surface_state),
++};
++
++static bool position_equal(const struct plasma_surface_state *a,
++		const struct plasma_surface_state *b) {
++	return a->has_position == b->has_position && a->x == b->x && a->y == b->y;
++}
++
++static void plasma_surface_destroy(struct plasma_surface *plasma_surface) {
++	wl_resource_set_user_data(plasma_surface->resource, NULL);
++	wlr_surface_synced_finish(&plasma_surface->synced);
++	wlr_addon_finish(&plasma_surface->addon);
++	free(plasma_surface);
++}
++
++static void plasma_surface_addon_destroy(struct wlr_addon *addon) {
++	struct plasma_surface *plasma_surface =
++		wl_container_of(addon, plasma_surface, addon);
++	plasma_surface_destroy(plasma_surface);
++}
++
++static const struct wlr_addon_interface plasma_surface_addon_impl = {
++	.name = "org_kde_plasma_surface",
++	.destroy = plasma_surface_addon_destroy,
++};
++
++static struct plasma_surface *plasma_surface_from_surface(
++		struct wlr_surface *surface) {
++	struct wlr_addon *addon = wlr_addon_find(&surface->addons, NULL,
++		&plasma_surface_addon_impl);
++	if (!addon) {
++		return NULL;
++	}
++	struct plasma_surface *plasma_surface =
++		wl_container_of(addon, plasma_surface, addon);
++	return plasma_surface;
++}
++
++static struct wlr_scene_tree *get_layer(uint32_t role) {
++	// KWin puts notifications below fullscreen windows, but critical
++	// notifications and on-screen displays above them. An applet popup is above
++	// them too as long as it has the focus.
++	switch (role) {
++	case ORG_KDE_PLASMA_SURFACE_ROLE_DESKTOP:
++		return root->layers.shell_background;
++	case ORG_KDE_PLASMA_SURFACE_ROLE_PANEL:
++		return root->layers.shell_top;
++	case ORG_KDE_PLASMA_SURFACE_ROLE_NOTIFICATION:
++		return root->layers.plasma_notification;
++	case ORG_KDE_PLASMA_SURFACE_ROLE_TOOLTIP:
++		return root->layers.plasma_tooltip;
++	case ORG_KDE_PLASMA_SURFACE_ROLE_CRITICALNOTIFICATION:
++		return root->layers.plasma_critical;
++	case ORG_KDE_PLASMA_SURFACE_ROLE_ONSCREENDISPLAY:
++		return root->layers.plasma_osd;
++	default:
++		return root->layers.plasma_popup;
++	}
++}
++
++static bool window_accepts_focus(struct sway_plasma_window *window) {
++	switch (window->role) {
++	case ORG_KDE_PLASMA_SURFACE_ROLE_ONSCREENDISPLAY:
++	case ORG_KDE_PLASMA_SURFACE_ROLE_TOOLTIP:
++		return false;
++	case ORG_KDE_PLASMA_SURFACE_ROLE_NOTIFICATION:
++	case ORG_KDE_PLASMA_SURFACE_ROLE_CRITICALNOTIFICATION:
++	case ORG_KDE_PLASMA_SURFACE_ROLE_PANEL:
++	case ORG_KDE_PLASMA_SURFACE_ROLE_DESKTOP:
++		return window->takes_focus;
++	default:
++		return true;
++	}
++}
++
++static void window_update_position(struct sway_plasma_window *window);
++
++/**
++ * Apply the requests which are not synchronized with wl_surface.commit.
++ */
++static void plasma_surface_update(struct plasma_surface *plasma_surface) {
++	struct wlr_xdg_toplevel *toplevel =
++		wlr_xdg_toplevel_try_from_wlr_surface(plasma_surface->surface);
++	if (!toplevel || !toplevel->base->data || !toplevel->base->surface->mapped) {
++		return;
++	}
++
++	struct sway_xdg_shell_view *xdg_shell_view = toplevel->base->data;
++	struct sway_plasma_window *window = xdg_shell_view->plasma_window;
++	if (!window) {
++		if (sway_plasma_shell_wants_toplevel(toplevel)) {
++			xdg_shell_view_remap(xdg_shell_view);
++		}
++		return;
++	}
++
++	if (window->role != plasma_surface->role) {
++		window->role = plasma_surface->role;
++		wlr_scene_node_reparent(&window->tree->node, get_layer(window->role));
++		window_update_position(window);
++	}
++	if (window->takes_focus != plasma_surface->takes_focus) {
++		window->takes_focus = plasma_surface->takes_focus;
++		if (window->takes_focus) {
++			sway_plasma_window_focus(window, input_manager_current_seat());
++		} else if (!window_accepts_focus(window)) {
++			// E.g. the user has replied to a notification
++			struct sway_seat *seat;
++			wl_list_for_each(seat, &server.input->seats, link) {
++				if (sway_plasma_shell_get_focus(seat) == window) {
++					sway_plasma_shell_unfocus(seat);
++				}
++			}
++			transaction_commit_dirty();
++		}
++	}
++}
++
++static void surface_handle_destroy(struct wl_client *client,
++		struct wl_resource *resource) {
++	wl_resource_destroy(resource);
++}
++
++static void surface_handle_set_output(struct wl_client *client,
++		struct wl_resource *resource, struct wl_resource *output) {
++	// The position is global, so there is no use for this. KWin ignores it too.
++}
++
++static void surface_handle_set_position(struct wl_client *client,
++		struct wl_resource *resource, int32_t x, int32_t y) {
++	struct plasma_surface *plasma_surface = wl_resource_get_user_data(resource);
++	if (plasma_surface) {
++		plasma_surface->pending = (struct plasma_surface_state){
++			.has_position = true,
++			.x = x,
++			.y = y,
++		};
++	}
++}
++
++static void surface_handle_set_role(struct wl_client *client,
++		struct wl_resource *resource, uint32_t role) {
++	struct plasma_surface *plasma_surface = wl_resource_get_user_data(resource);
++	if (plasma_surface) {
++		plasma_surface->role = role <= ORG_KDE_PLASMA_SURFACE_ROLE_APPLETPOPUP ?
++			role : ORG_KDE_PLASMA_SURFACE_ROLE_NORMAL;
++		plasma_surface_update(plasma_surface);
++	}
++}
++
++static void surface_handle_set_panel_behavior(struct wl_client *client,
++		struct wl_resource *resource, uint32_t flag) {
++	// Plasma panels use layer-shell
++}
++
++static void surface_handle_set_skip_taskbar(struct wl_client *client,
++		struct wl_resource *resource, uint32_t skip) {
++	// Plasma windows are never announced as toplevels
++}
++
++static void surface_handle_panel_auto_hide(struct wl_client *client,
++		struct wl_resource *resource) {
++	wl_resource_post_error(resource,
++		ORG_KDE_PLASMA_SURFACE_ERROR_PANEL_NOT_AUTO_HIDE,
++		"Not an auto hide panel");
++}
++
++static void surface_handle_set_panel_takes_focus(struct wl_client *client,
++		struct wl_resource *resource, uint32_t takes_focus) {
++	struct plasma_surface *plasma_surface = wl_resource_get_user_data(resource);
++	if (plasma_surface) {
++		plasma_surface->takes_focus = takes_focus;
++		plasma_surface_update(plasma_surface);
++	}
++}
++
++static void surface_handle_set_skip_switcher(struct wl_client *client,
++		struct wl_resource *resource, uint32_t skip) {
++	// Plasma windows are never announced as toplevels
++}
++
++static void surface_handle_open_under_cursor(struct wl_client *client,
++		struct wl_resource *resource) {
++	struct plasma_surface *plasma_surface = wl_resource_get_user_data(resource);
++	if (plasma_surface) {
++		// This only affects the next map
++		plasma_surface->open_under_cursor = true;
++	}
++}
++
++static const struct org_kde_plasma_surface_interface surface_impl = {
++	.destroy = surface_handle_destroy,
++	.set_output = surface_handle_set_output,
++	.set_position = surface_handle_set_position,
++	.set_role = surface_handle_set_role,
++	.set_panel_behavior = surface_handle_set_panel_behavior,
++	.set_skip_taskbar = surface_handle_set_skip_taskbar,
++	.panel_auto_hide_hide = surface_handle_panel_auto_hide,
++	.panel_auto_hide_show = surface_handle_panel_auto_hide,
++	.set_panel_takes_focus = surface_handle_set_panel_takes_focus,
++	.set_skip_switcher = surface_handle_set_skip_switcher,
++	.open_under_cursor = surface_handle_open_under_cursor,
++};
++
++static void surface_handle_resource_destroy(struct wl_resource *resource) {
++	// A window which is still mapped keeps its role until it's unmapped.
++	// Otherwise it would flash up as a normal window when it's closed.
++	struct plasma_surface *plasma_surface = wl_resource_get_user_data(resource);
++	if (plasma_surface) {
++		plasma_surface_destroy(plasma_surface);
++	}
++}
++
++/*
++ * Global
++ */
++
++static void shell_handle_get_surface(struct wl_client *client,
++		struct wl_resource *shell_resource, uint32_t id,
++		struct wl_resource *surface_resource) {
++	struct wlr_surface *surface = wlr_surface_from_resource(surface_resource);
++	if (plasma_surface_from_surface(surface)) {
++		wl_resource_post_error(shell_resource, 0,
++			"the wl_surface already has an org_kde_plasma_surface");
++		return;
++	}
++
++	struct plasma_surface *plasma_surface = calloc(1, sizeof(*plasma_surface));
++	if (!plasma_surface) {
++		wl_client_post_no_memory(client);
++		return;
++	}
++	if (!wlr_surface_synced_init(&plasma_surface->synced, surface,
++			&plasma_surface_synced_impl, &plasma_surface->pending,
++			&plasma_surface->current)) {
++		free(plasma_surface);
++		wl_client_post_no_memory(client);
++		return;
++	}
++	plasma_surface->resource = wl_resource_create(client,
++		&org_kde_plasma_surface_interface,
++		wl_resource_get_version(shell_resource), id);
++	if (!plasma_surface->resource) {
++		wlr_surface_synced_finish(&plasma_surface->synced);
++		free(plasma_surface);
++		wl_client_post_no_memory(client);
++		return;
++	}
++	plasma_surface->surface = surface;
++	wlr_addon_init(&plasma_surface->addon, &surface->addons, NULL,
++		&plasma_surface_addon_impl);
++	wl_resource_set_implementation(plasma_surface->resource, &surface_impl,
++		plasma_surface, surface_handle_resource_destroy);
++}
++
++static const struct org_kde_plasma_shell_interface shell_impl = {
++	.get_surface = shell_handle_get_surface,
++};
++
++static void handle_bind(struct wl_client *client, void *data,
++		uint32_t version, uint32_t id) {
++	struct wl_resource *resource = wl_resource_create(client,
++		&org_kde_plasma_shell_interface, version, id);
++	if (!resource) {
++		wl_client_post_no_memory(client);
++		return;
++	}
++	wl_resource_set_implementation(resource, &shell_impl, data, NULL);
++}
++
++static void handle_layout_change(struct wl_listener *listener, void *data) {
++	struct sway_plasma_shell *shell =
++		wl_container_of(listener, shell, layout_change);
++	struct sway_plasma_window *window;
++	wl_list_for_each(window, &shell->windows, link) {
++		window_update_position(window);
++	}
++}
++
++static void handle_layout_destroy(struct wl_listener *listener, void *data) {
++	struct sway_plasma_shell *shell =
++		wl_container_of(listener, shell, layout_destroy);
++	wl_list_remove(&shell->layout_change.link);
++	wl_list_remove(&shell->layout_destroy.link);
++	wl_list_init(&shell->layout_change.link);
++	wl_list_init(&shell->layout_destroy.link);
++}
++
++static void handle_display_destroy(struct wl_listener *listener, void *data) {
++	struct sway_plasma_shell *shell =
++		wl_container_of(listener, shell, display_destroy);
++	wl_list_remove(&shell->layout_change.link);
++	wl_list_remove(&shell->layout_destroy.link);
++	wl_list_remove(&shell->display_destroy.link);
++	wl_global_destroy(shell->global);
++	free(shell);
++}
++
++struct sway_plasma_shell *sway_plasma_shell_create(struct wl_display *display) {
++	struct sway_plasma_shell *shell = calloc(1, sizeof(*shell));
++	if (!shell) {
++		return NULL;
++	}
++
++	shell->global = wl_global_create(display, &org_kde_plasma_shell_interface,
++		PLASMA_SHELL_VERSION, shell, handle_bind);
++	if (!shell->global) {
++		free(shell);
++		return NULL;
++	}
++	wl_list_init(&shell->windows);
++
++	shell->layout_change.notify = handle_layout_change;
++	wl_signal_add(&root->output_layout->events.change, &shell->layout_change);
++	shell->layout_destroy.notify = handle_layout_destroy;
++	wl_signal_add(&root->output_layout->events.destroy, &shell->layout_destroy);
++	shell->display_destroy.notify = handle_display_destroy;
++	wl_display_add_destroy_listener(display, &shell->display_destroy);
++
++	return shell;
++}
++
++bool sway_plasma_shell_wants_toplevel(struct wlr_xdg_toplevel *toplevel) {
++	struct plasma_surface *plasma_surface =
++		plasma_surface_from_surface(toplevel->base->surface);
++	return plasma_surface &&
++		(plasma_surface->role != ORG_KDE_PLASMA_SURFACE_ROLE_NORMAL ||
++		plasma_surface->current.has_position ||
++		plasma_surface->open_under_cursor);
++}
++
++/*
++ * Placement
++ */
++
++/**
++ * Get the output at a point in layout coordinates, or the closest one. Returns
++ * NULL if there are no outputs.
++ */
++static struct wlr_output *closest_output(double lx, double ly) {
++	wlr_output_layout_closest_point(root->output_layout, NULL, lx, ly, &lx, &ly);
++	return wlr_output_layout_output_at(root->output_layout, lx, ly);
++}
++
++/**
++ * Get the area of an output which isn't covered by panels.
++ */
++static struct wlr_box get_usable_area(struct wlr_output *wlr_output) {
++	struct wlr_box box;
++	wlr_output_layout_get_box(root->output_layout, wlr_output, &box);
++	struct sway_output *output = wlr_output->data;
++	if (output && !wlr_box_empty(&output->usable_area)) {
++		box.x += output->usable_area.x;
++		box.y += output->usable_area.y;
++		box.width = output->usable_area.width;
++		box.height = output->usable_area.height;
++	}
++	return box;
++}
++
++static struct wlr_output *get_focused_output(void) {
++	struct sway_workspace *workspace =
++		seat_get_focused_workspace(input_manager_current_seat());
++	if (workspace && workspace->output && workspace->output->enabled) {
++		return workspace->output->wlr_output;
++	}
++	return closest_output(0, 0);
++}
++
++static void constrain_box(struct wlr_box *box, const struct wlr_box *bounds) {
++	// The top left corner has priority if the box is too large
++	box->x = MAX(MIN(box->x, bounds->x + bounds->width - box->width), bounds->x);
++	box->y = MAX(MIN(box->y, bounds->y + bounds->height - box->height), bounds->y);
++}
++
++static void window_update_position(struct sway_plasma_window *window) {
++	struct wlr_box box = {
++		.x = window->x,
++		.y = window->y,
++		.width = window->width,
++		.height = window->height,
++	};
++
++	struct wlr_output *output = closest_output(window->x, window->y);
++	if (output) {
++		struct wlr_box area = get_usable_area(output);
++		switch (window->placement) {
++		case PLASMA_PLACEMENT_AUTO:
++			box.x = area.x + (area.width - box.width) / 2;
++			box.y = area.y + (area.height - box.height) / 2;
++			if (window->role == ORG_KDE_PLASMA_SURFACE_ROLE_ONSCREENDISPLAY ||
++					window->role == ORG_KDE_PLASMA_SURFACE_ROLE_NOTIFICATION ||
++					window->role == ORG_KDE_PLASMA_SURFACE_ROLE_CRITICALNOTIFICATION) {
++				// Like KWin, center it on the lower third
++				box.y += area.height / 6;
++			}
++			constrain_box(&box, &area);
++			break;
++		case PLASMA_PLACEMENT_CURSOR:
++			constrain_box(&box, &area);
++			break;
++		case PLASMA_PLACEMENT_POSITION:
++			// Do what the client says, unless the window would be lost, e.g.
++			// because the output it was on is gone
++			if (!wlr_output_layout_intersects(root->output_layout, NULL, &box)) {
++				constrain_box(&box, &area);
++			}
++			break;
++		}
++	}
++
++	wlr_scene_node_set_position(&window->tree->node, box.x, box.y);
++	wlr_scene_node_set_position(&window->popups->node, box.x, box.y);
++}
++
++void sway_plasma_shell_send_initial_scale(struct wlr_xdg_toplevel *toplevel) {
++	struct wlr_surface *surface = toplevel->base->surface;
++	struct plasma_surface *plasma_surface = plasma_surface_from_surface(surface);
++	if (!plasma_surface || !sway_plasma_shell_wants_toplevel(toplevel)) {
++		return;
++	}
++
++	struct wlr_output *output = plasma_surface->current.has_position ?
++		closest_output(plasma_surface->current.x, plasma_surface->current.y) :
++		get_focused_output();
++	if (output) {
++		wlr_fractional_scale_v1_notify_scale(surface, output->scale);
++		wlr_surface_set_preferred_buffer_scale(surface, ceil(output->scale));
++	}
++}
++
++/*
++ * Popups of Plasma windows
++ */
++
++static void popup_unconstrain(struct plasma_popup *popup) {
++	int lx, ly;
++	wlr_scene_node_coords(&popup->window->tree->node, &lx, &ly);
++	struct wlr_output *output = closest_output(
++		lx + popup->window->width / 2.0, ly + popup->window->height / 2.0);
++	if (!output) {
++		return;
++	}
++
++	// The output box in the coordinate system of the toplevel
++	struct wlr_box box;
++	wlr_output_layout_get_box(root->output_layout, output, &box);
++	box.x -= lx;
++	box.y -= ly;
++	wlr_xdg_popup_unconstrain_from_box(popup->wlr_popup, &box);
++}
++
++static void popup_handle_commit(struct wl_listener *listener, void *data) {
++	struct plasma_popup *popup = wl_container_of(listener, popup, commit);
++	if (popup->wlr_popup->base->initial_commit) {
++		popup_unconstrain(popup);
++	}
++}
++
++static void popup_handle_reposition(struct wl_listener *listener, void *data) {
++	struct plasma_popup *popup = wl_container_of(listener, popup, reposition);
++	popup_unconstrain(popup);
++}
++
++static void popup_handle_destroy(struct wl_listener *listener, void *data) {
++	struct plasma_popup *popup = wl_container_of(listener, popup, destroy);
++	wl_list_remove(&popup->commit.link);
++	wl_list_remove(&popup->new_popup.link);
++	wl_list_remove(&popup->reposition.link);
++	wl_list_remove(&popup->destroy.link);
++	free(popup);
++}
++
++static void popup_create(struct sway_plasma_window *window,
++	struct wlr_xdg_popup *wlr_popup, struct wlr_scene_tree *parent);
++
++static void popup_handle_new_popup(struct wl_listener *listener, void *data) {
++	struct plasma_popup *popup = wl_container_of(listener, popup, new_popup);
++	popup_create(popup->window, data, popup->tree);
++}
++
++static void popup_create(struct sway_plasma_window *window,
++		struct wlr_xdg_popup *wlr_popup, struct wlr_scene_tree *parent) {
++	struct plasma_popup *popup = calloc(1, sizeof(*popup));
++	if (!popup) {
++		sway_log(SWAY_ERROR, "Allocation failed");
++		return;
++	}
++	popup->window = window;
++	popup->wlr_popup = wlr_popup;
++	popup->tree = wlr_scene_xdg_surface_create(parent, wlr_popup->base);
++	if (!popup->tree) {
++		sway_log(SWAY_ERROR, "Allocation failed");
++		free(popup);
++		return;
++	}
++
++	popup->commit.notify = popup_handle_commit;
++	wl_signal_add(&wlr_popup->base->surface->events.commit, &popup->commit);
++	popup->new_popup.notify = popup_handle_new_popup;
++	wl_signal_add(&wlr_popup->base->events.new_popup, &popup->new_popup);
++	popup->reposition.notify = popup_handle_reposition;
++	wl_signal_add(&wlr_popup->events.reposition, &popup->reposition);
++	popup->destroy.notify = popup_handle_destroy;
++	wl_signal_add(&wlr_popup->events.destroy, &popup->destroy);
++}
++
++/*
++ * Plasma windows
++ */
++
++static void window_handle_new_popup(struct wl_listener *listener, void *data) {
++	struct sway_plasma_window *window =
++		wl_container_of(listener, window, new_popup);
++	popup_create(window, data, window->popups);
++}
++
++static void window_handle_request_maximize(struct wl_listener *listener,
++		void *data) {
++	struct sway_plasma_window *window =
++		wl_container_of(listener, window, request_maximize);
++	// Not supported, but the client must get a configure event
++	wlr_xdg_surface_schedule_configure(window->toplevel->base);
++}
++
++static void window_handle_request_fullscreen(struct wl_listener *listener,
++		void *data) {
++	struct sway_plasma_window *window =
++		wl_container_of(listener, window, request_fullscreen);
++	wlr_xdg_surface_schedule_configure(window->toplevel->base);
++}
++
++static void window_handle_request_resize(struct wl_listener *listener,
++		void *data) {
++	struct sway_plasma_window *window =
++		wl_container_of(listener, window, request_resize);
++	struct wlr_xdg_toplevel_resize_event *event = data;
++	struct sway_seat *seat = event->seat->seat->data;
++	if (event->serial == seat->last_button_serial &&
++			seat->cursor->pressed_button_count > 0) {
++		seatop_begin_resize_plasma_window(seat, window, event->edges);
++	}
++}
++
++struct sway_plasma_window *sway_plasma_window_create(
++		struct sway_xdg_shell_view *xdg_shell_view) {
++	struct wlr_xdg_toplevel *toplevel = xdg_shell_view->view.wlr_xdg_toplevel;
++	struct plasma_surface *plasma_surface =
++		plasma_surface_from_surface(toplevel->base->surface);
++	if (!sway_assert(plasma_surface, "Expected a Plasma surface")) {
++		return NULL;
++	}
++
++	struct sway_plasma_window *window = calloc(1, sizeof(*window));
++	if (!window) {
++		goto error;
++	}
++	window->xdg_shell_view = xdg_shell_view;
++	window->toplevel = toplevel;
++	window->role = plasma_surface->role;
++	window->takes_focus = plasma_surface->takes_focus;
++	window->width = toplevel->base->geometry.width;
++	window->height = toplevel->base->geometry.height;
++	wl_signal_init(&window->events.unmap);
++
++	// It's moved to its layer when the position is known. Otherwise the surface
++	// would enter the wrong output first.
++	window->tree = wlr_scene_xdg_surface_create(root->staging, toplevel->base);
++	if (!window->tree) {
++		goto error_window;
++	}
++	window->popups = wlr_scene_tree_create(root->layers.popup);
++	if (!window->popups) {
++		goto error_tree;
++	}
++	window->popup_desc.relative = &window->tree->node;
++	if (!scene_descriptor_assign(&window->tree->node,
++				SWAY_SCENE_DESC_PLASMA_WINDOW, window) ||
++			!scene_descriptor_assign(&window->popups->node,
++				SWAY_SCENE_DESC_PLASMA_WINDOW, window) ||
++			!scene_descriptor_assign(&window->popups->node,
++				SWAY_SCENE_DESC_POPUP, &window->popup_desc)) {
++		goto error_popups;
++	}
++
++	struct sway_seat *seat = input_manager_current_seat();
++	if (plasma_surface->open_under_cursor) {
++		window->placement = PLASMA_PLACEMENT_CURSOR;
++		window->x = floor(seat->cursor->cursor->x);
++		window->y = floor(seat->cursor->cursor->y);
++	} else if (plasma_surface->current.has_position) {
++		window->placement = PLASMA_PLACEMENT_POSITION;
++		window->x = plasma_surface->current.x;
++		window->y = plasma_surface->current.y;
++	} else {
++		window->placement = PLASMA_PLACEMENT_AUTO;
++		struct wlr_output *output = get_focused_output();
++		if (output) {
++			struct wlr_box box;
++			wlr_output_layout_get_box(root->output_layout, output, &box);
++			window->x = box.x;
++			window->y = box.y;
++		}
++	}
++	plasma_surface->open_under_cursor = false;
++	plasma_surface->applied = plasma_surface->current;
++
++	window->new_popup.notify = window_handle_new_popup;
++	wl_signal_add(&toplevel->base->events.new_popup, &window->new_popup);
++	window->request_maximize.notify = window_handle_request_maximize;
++	wl_signal_add(&toplevel->events.request_maximize, &window->request_maximize);
++	window->request_fullscreen.notify = window_handle_request_fullscreen;
++	wl_signal_add(&toplevel->events.request_fullscreen,
++		&window->request_fullscreen);
++	window->request_resize.notify = window_handle_request_resize;
++	wl_signal_add(&toplevel->events.request_resize, &window->request_resize);
++
++	wl_list_insert(&server.plasma_shell->windows, &window->link);
++	xdg_shell_view->plasma_window = window;
++
++	sway_log(SWAY_DEBUG, "New Plasma window with role %" PRIu32, window->role);
++
++	window_update_position(window);
++	wlr_scene_node_reparent(&window->tree->node, get_layer(window->role));
++	sway_plasma_window_focus(window, seat);
++	cursor_rebase_all();
++	return window;
++
++error_popups:
++	wlr_scene_node_destroy(&window->popups->node);
++error_tree:
++	wlr_scene_node_destroy(&window->tree->node);
++error_window:
++	free(window);
++error:
++	sway_log(SWAY_ERROR, "Failed to allocate a Plasma window");
++	return NULL;
++}
++
++void sway_plasma_window_destroy(struct sway_plasma_window *window) {
++	wl_signal_emit_mutable(&window->events.unmap, NULL);
++
++	struct sway_seat *seat;
++	wl_list_for_each(seat, &server.input->seats, link) {
++		if (sway_plasma_shell_get_focus(seat) == window) {
++			sway_plasma_shell_unfocus(seat);
++		}
++	}
++
++	window->xdg_shell_view->plasma_window = NULL;
++	wl_list_remove(&window->link);
++	wl_list_remove(&window->new_popup.link);
++	wl_list_remove(&window->request_maximize.link);
++	wl_list_remove(&window->request_fullscreen.link);
++	wl_list_remove(&window->request_resize.link);
++
++	// The popups refer to the window
++	struct wlr_xdg_popup *popup, *tmp;
++	wl_list_for_each_safe(popup, tmp, &window->toplevel->base->popups, link) {
++		wlr_xdg_popup_destroy(popup);
++	}
++	wlr_scene_node_destroy(&window->popups->node);
++	wlr_scene_node_destroy(&window->tree->node);
++	free(window);
++
++	transaction_commit_dirty();
++	cursor_rebase_all();
++}
++
++void sway_plasma_window_handle_commit(struct sway_plasma_window *window) {
++	const struct wlr_box *geometry = &window->toplevel->base->geometry;
++	bool changed = false;
++
++	if (geometry->width != window->width || geometry->height != window->height) {
++		if (window->resize_edges & WLR_EDGE_LEFT) {
++			window->x += window->width - geometry->width;
++		}
++		if (window->resize_edges & WLR_EDGE_TOP) {
++			window->y += window->height - geometry->height;
++		}
++		window->width = geometry->width;
++		window->height = geometry->height;
++		changed = true;
++
++		// Don't ask for the old size again in the next configure event
++		if (window->resize_edges == WLR_EDGE_NONE &&
++				window->toplevel->scheduled.width > 0) {
++			wlr_xdg_toplevel_set_size(window->toplevel,
++				window->width, window->height);
++		}
++	}
++
++	struct plasma_surface *plasma_surface =
++		plasma_surface_from_surface(window->toplevel->base->surface);
++	if (plasma_surface && !position_equal(&plasma_surface->current,
++			&plasma_surface->applied)) {
++		plasma_surface->applied = plasma_surface->current;
++		// The user is in charge while resizing
++		if (window->resize_edges == WLR_EDGE_NONE) {
++			window->placement = PLASMA_PLACEMENT_POSITION;
++			window->x = plasma_surface->current.x;
++			window->y = plasma_surface->current.y;
++			changed = true;
++		}
++	}
++
++	if (changed) {
++		window_update_position(window);
++		cursor_rebase_all();
++	}
++}
++
++struct sway_plasma_window *sway_plasma_window_from_surface(
++		struct wlr_surface *surface) {
++	while (surface) {
++		surface = wlr_surface_get_root_surface(surface);
++
++		struct wlr_xdg_surface *xdg_surface =
++			wlr_xdg_surface_try_from_wlr_surface(surface);
++		if (!xdg_surface) {
++			return NULL;
++		}
++		if (xdg_surface->role == WLR_XDG_SURFACE_ROLE_TOPLEVEL) {
++			struct sway_xdg_shell_view *xdg_shell_view = xdg_surface->data;
++			return xdg_shell_view ? xdg_shell_view->plasma_window : NULL;
++		}
++		if (xdg_surface->role != WLR_XDG_SURFACE_ROLE_POPUP ||
++				!xdg_surface->popup) {
++			return NULL;
++		}
++		surface = xdg_surface->popup->parent;
++	}
++	return NULL;
++}
++
++/*
++ * Focus
++ */
++
++struct sway_plasma_window *sway_plasma_shell_get_focus(struct sway_seat *seat) {
++	return sway_plasma_window_from_surface(
++		seat->wlr_seat->keyboard_state.focused_surface);
++}
++
++bool sway_plasma_window_is_popup(struct sway_plasma_window *window) {
++	return window->role == ORG_KDE_PLASMA_SURFACE_ROLE_APPLETPOPUP;
++}
++
++static void set_activated(struct sway_plasma_window *window, bool activated) {
++	if (window->toplevel->base->initialized) {
++		wlr_xdg_toplevel_set_activated(window->toplevel, activated);
++	}
++}
++
++void sway_plasma_shell_handle_focus_change(struct wlr_surface *old_surface,
++		struct wlr_surface *new_surface) {
++	struct sway_plasma_window *old_window =
++		sway_plasma_window_from_surface(old_surface);
++	struct sway_plasma_window *new_window =
++		sway_plasma_window_from_surface(new_surface);
++	if (old_window == new_window) {
++		return;
++	}
++	if (old_window) {
++		set_activated(old_window, false);
++	}
++	if (new_window) {
++		set_activated(new_window, true);
++	}
++}
++
++void sway_plasma_window_focus(struct sway_plasma_window *window,
++		struct sway_seat *seat) {
++	struct wlr_surface *surface = window->toplevel->base->surface;
++	if (!window_accepts_focus(window) || seat->has_exclusive_layer ||
++			!seat_is_input_allowed(seat, surface)) {
++		return;
++	}
++
++	wlr_scene_node_raise_to_top(&window->tree->node);
++	struct sway_plasma_window *previous = sway_plasma_shell_get_focus(seat);
++	if (previous == window) {
++		return;
++	}
++	struct sway_node *focus = seat_get_focus(seat);
++	window->refocus_view = previous ? previous->refocus_view :
++		!focus || node_is_view(focus);
++
++	// The focus doesn't go back to a layer surface when the window is closed
++	seat->focused_layer = NULL;
++	seat_set_focus_surface(seat, surface, true);
++	transaction_commit_dirty();
++}
++
++void sway_plasma_shell_end_grab(struct sway_seat *seat,
++		struct wlr_surface *new_surface) {
++	struct sway_plasma_window *window = sway_plasma_shell_get_focus(seat);
++	if (!window || !wlr_seat_keyboard_has_grab(seat->wlr_seat) ||
++			sway_plasma_window_from_surface(new_surface) == window) {
++		return;
++	}
++
++	struct wlr_xdg_popup *popup, *tmp;
++	wl_list_for_each_safe(popup, tmp, &window->toplevel->base->popups, link) {
++		if (popup->seat) {
++			wlr_xdg_popup_destroy(popup);
++		}
++	}
++}
++
++void sway_plasma_shell_unfocus(struct sway_seat *seat) {
++	struct sway_plasma_window *window = sway_plasma_shell_get_focus(seat);
++	if (!window) {
++		return;
++	}
++
++	seat_set_focus_surface(seat, NULL, false);
++	struct sway_node *previous = seat_get_focus_inactive(seat, &root->node);
++	if (previous && window->refocus_view && !node_is_view(previous)) {
++		// The view which had the focus is gone, so use the next one
++		struct sway_container *view = seat_get_focus_inactive_view(seat, previous);
++		if (view) {
++			previous = &view->node;
++		}
++	}
++	if (previous) {
++		// Hack to get seat to re-focus the return value of get_focus
++		seat_set_focus(seat, NULL);
++		seat_set_focus(seat, previous);
++	}
++}
+diff --git a/sway/desktop/transaction.c b/sway/desktop/transaction.c
+index 6874ada..5ce87c7 100644
+--- a/sway/desktop/transaction.c
++++ b/sway/desktop/transaction.c
+@@ -738,6 +738,7 @@ static void arrange_root(struct sway_root *root) {
+ 	wlr_scene_node_set_enabled(&root->layers.tiling->node, !fs);
+ 	wlr_scene_node_set_enabled(&root->layers.floating->node, !fs);
+ 	wlr_scene_node_set_enabled(&root->layers.shell_top->node, !fs);
++	wlr_scene_node_set_enabled(&root->layers.plasma_notification->node, !fs);
+ 	wlr_scene_node_set_enabled(&root->layers.fullscreen->node, !fs);
+ 
+ 	// hide all contents in the scratchpad
+diff --git a/sway/desktop/xdg_shell.c b/sway/desktop/xdg_shell.c
+index 7217e13..8c65055 100644
+--- a/sway/desktop/xdg_shell.c
++++ b/sway/desktop/xdg_shell.c
+@@ -8,6 +8,7 @@
+ #include "log.h"
+ #include "sway/decoration.h"
+ #include "sway/scene_descriptor.h"
++#include "sway/desktop/plasma_shell.h"
+ #include "sway/desktop/transaction.h"
+ #include "sway/input/cursor.h"
+ #include "sway/input/input-manager.h"
+@@ -303,6 +304,7 @@ static void handle_commit(struct wl_listener *listener, void *data) {
+ 		wlr_xdg_toplevel_set_wm_capabilities(view->wlr_xdg_toplevel,
+ 			WLR_XDG_TOPLEVEL_WM_CAPABILITIES_FULLSCREEN);
+ 		// TODO: wlr_xdg_toplevel_set_bounds()
++		sway_plasma_shell_send_initial_scale(view->wlr_xdg_toplevel);
+ 		return;
+ 	}
+ 
+@@ -310,6 +312,15 @@ static void handle_commit(struct wl_listener *listener, void *data) {
+ 		return;
+ 	}
+ 
++	if (!xdg_shell_view->plasma_window &&
++			sway_plasma_shell_wants_toplevel(view->wlr_xdg_toplevel)) {
++		xdg_shell_view_remap(xdg_shell_view);
++	}
++	if (xdg_shell_view->plasma_window) {
++		sway_plasma_window_handle_commit(xdg_shell_view->plasma_window);
++		return;
++	}
++
+ 	struct wlr_box *new_geo = &xdg_surface->geometry;
+ 	bool new_size = new_geo->width != view->geometry.width ||
+ 			new_geo->height != view->geometry.height ||
+@@ -457,6 +468,11 @@ static void handle_unmap(struct wl_listener *listener, void *data) {
+ 		wl_container_of(listener, xdg_shell_view, unmap);
+ 	struct sway_view *view = &xdg_shell_view->view;
+ 
++	if (xdg_shell_view->plasma_window) {
++		sway_plasma_window_destroy(xdg_shell_view->plasma_window);
++		return;
++	}
++
+ 	if (!sway_assert(view->surface, "Cannot unmap unmapped view")) {
+ 		return;
+ 	}
+@@ -478,6 +494,11 @@ static void handle_map(struct wl_listener *listener, void *data) {
+ 	struct sway_view *view = &xdg_shell_view->view;
+ 	struct wlr_xdg_toplevel *toplevel = view->wlr_xdg_toplevel;
+ 
++	if (sway_plasma_shell_wants_toplevel(toplevel) &&
++			sway_plasma_window_create(xdg_shell_view)) {
++		return;
++	}
++
+ 	view->natural_width = toplevel->base->geometry.width;
+ 	view->natural_height = toplevel->base->geometry.height;
+ 
+@@ -530,6 +551,19 @@ static void handle_map(struct wl_listener *listener, void *data) {
+ 			&xdg_shell_view->set_app_id);
+ }
+ 
++void xdg_shell_view_remap(struct sway_xdg_shell_view *xdg_shell_view) {
++	handle_unmap(&xdg_shell_view->unmap, NULL);
++	handle_map(&xdg_shell_view->map, NULL);
++
++	if (xdg_shell_view->plasma_window) {
++		// It isn't tiled anymore, so let the client choose the size again
++		struct wlr_xdg_toplevel *toplevel = xdg_shell_view->view.wlr_xdg_toplevel;
++		wlr_xdg_toplevel_set_tiled(toplevel, WLR_EDGE_NONE);
++		wlr_xdg_toplevel_set_fullscreen(toplevel, false);
++		wlr_xdg_toplevel_set_size(toplevel, 0, 0);
++	}
++}
++
+ static void handle_destroy(struct wl_listener *listener, void *data) {
+ 	struct sway_xdg_shell_view *xdg_shell_view =
+ 		wl_container_of(listener, xdg_shell_view, destroy);
+diff --git a/sway/input/cursor.c b/sway/input/cursor.c
+index fc0f11f..23fcbc3 100644
+--- a/sway/input/cursor.c
++++ b/sway/input/cursor.c
+@@ -96,9 +96,10 @@ struct sway_node *node_at_coords(
+ 				return &con->node;
+ 			}
+ 
+-			if (scene_descriptor_try_get(current, SWAY_SCENE_DESC_LAYER_SHELL)) {
++			if (scene_descriptor_try_get(current, SWAY_SCENE_DESC_LAYER_SHELL) ||
++					scene_descriptor_try_get(current, SWAY_SCENE_DESC_PLASMA_WINDOW)) {
+ 				// We don't want to feed through the current workspace on
+-				// layer shells
++				// layer shells and Plasma windows
+ 				return NULL;
+ 			}
+ 
+@@ -814,7 +815,7 @@ static void check_constraint_region(struct sway_cursor *cursor) {
+ 	struct wlr_pointer_constraint_v1 *constraint = cursor->active_constraint;
+ 	pixman_region32_t *region = &constraint->region;
+ 	struct sway_view *view = view_from_wlr_surface(constraint->surface);
+-	if (cursor->active_confine_requires_warp && view) {
++	if (cursor->active_confine_requires_warp && view && view->container) {
+ 		cursor->active_confine_requires_warp = false;
+ 
+ 		struct sway_container *con = view->container;
+@@ -1278,7 +1279,7 @@ static void warp_to_constraint_cursor_hint(struct sway_cursor *cursor) {
+ 		double sy = constraint->current.cursor_hint.y;
+ 
+ 		struct sway_view *view = view_from_wlr_surface(constraint->surface);
+-		if (!view) {
++		if (!view || !view->container) {
+ 			return;
+ 		}
+ 
+diff --git a/sway/input/seat.c b/sway/input/seat.c
+index 0434d63..2e57a6f 100644
+--- a/sway/input/seat.c
++++ b/sway/input/seat.c
+@@ -17,6 +17,7 @@
+ #include "list.h"
+ #include "log.h"
+ #include "sway/config.h"
++#include "sway/desktop/plasma_shell.h"
+ #include "sway/scene_descriptor.h"
+ #include "sway/input/cursor.h"
+ #include "sway/input/input-manager.h"
+@@ -87,6 +88,7 @@ static void handle_seat_destroy(struct wl_listener *listener, void *data) {
+ 	}
+ 	sway_input_method_relay_finish(&seat->im_relay);
+ 	sway_cursor_destroy(seat->cursor);
++	wl_list_remove(&seat->keyboard_focus_change.link);
+ 	wl_list_remove(&seat->new_node.link);
+ 	wl_list_remove(&seat->request_start_drag.link);
+ 	wl_list_remove(&seat->start_drag.link);
+@@ -155,6 +157,7 @@ static struct sway_keyboard *sway_keyboard_for_wlr_keyboard(
+ 
+ static void seat_keyboard_notify_enter(struct sway_seat *seat,
+ 		struct wlr_surface *surface) {
++	sway_plasma_shell_end_grab(seat, surface);
+ 	struct wlr_keyboard *keyboard = wlr_seat_get_keyboard(seat->wlr_seat);
+ 	if (!keyboard) {
+ 		wlr_seat_keyboard_notify_enter(seat->wlr_seat, surface, NULL, 0, NULL);
+@@ -509,6 +512,12 @@ static void collect_focus_container_iter(struct sway_container *container,
+ 	collect_focus_iter(&container->node, data);
+ }
+ 
++static void handle_keyboard_focus_change(struct wl_listener *listener,
++		void *data) {
++	struct wlr_seat_keyboard_focus_change_event *event = data;
++	sway_plasma_shell_handle_focus_change(event->old_surface, event->new_surface);
++}
++
+ struct sway_seat *seat_create(const char *seat_name) {
+ 	struct sway_seat *seat = calloc(1, sizeof(struct sway_seat));
+ 	if (!seat) {
+@@ -561,6 +570,10 @@ struct sway_seat *seat_create(const char *seat_name) {
+ 
+ 	seat->deferred_bindings = create_list();
+ 
++	seat->keyboard_focus_change.notify = handle_keyboard_focus_change;
++	wl_signal_add(&seat->wlr_seat->keyboard_state.events.focus_change,
++		&seat->keyboard_focus_change);
++
+ 	wl_signal_add(&root->events.new_node, &seat->new_node);
+ 	seat->new_node.notify = handle_new_node;
+ 
+@@ -1265,6 +1278,14 @@ void seat_set_focus(struct sway_seat *seat, struct sway_node *node) {
+ 	} else {
+ 		seat_set_workspace_focus(seat, node);
+ 	}
++
++	// Only views get the keyboard focus, so a Plasma window would keep it when
++	// e.g. an empty workspace is focused
++	struct sway_node *focus = seat_get_focus(seat);
++	if (focus && !node_is_view(focus) && sway_plasma_shell_get_focus(seat)) {
++		seat_set_focus_surface(seat, NULL, false);
++	}
++
+ 	if (server.session_lock.lock) {
+ 		seat_set_focus_surface(seat, server.session_lock.lock->focused, false);
+ 	}
+@@ -1291,6 +1312,7 @@ void seat_set_focus_surface(struct sway_seat *seat,
+ 	if (surface) {
+ 		seat_keyboard_notify_enter(seat, surface);
+ 	} else {
++		sway_plasma_shell_end_grab(seat, NULL);
+ 		wlr_seat_keyboard_notify_clear_focus(seat->wlr_seat);
+ 	}
+ 
+@@ -1338,6 +1360,11 @@ void seat_unfocus_unless_client(struct sway_seat *seat, struct wl_client *client
+ 			seat_set_focus(seat, NULL);
+ 		}
+ 	}
++	struct sway_plasma_window *plasma_window = sway_plasma_shell_get_focus(seat);
++	if (plasma_window && wl_resource_get_client(
++				plasma_window->toplevel->resource) != client) {
++		seat_set_focus_surface(seat, NULL, false);
++	}
+ 	if (seat->wlr_seat->pointer_state.focused_client) {
+ 		if (seat->wlr_seat->pointer_state.focused_client->client != client) {
+ 			wlr_seat_pointer_notify_clear_focus(seat->wlr_seat);
+diff --git a/sway/input/seatop_default.c b/sway/input/seatop_default.c
+index df8232a..d103ce4 100644
+--- a/sway/input/seatop_default.c
++++ b/sway/input/seatop_default.c
+@@ -5,6 +5,7 @@
+ #include <wlr/types/wlr_tablet_v2.h>
+ #include <wlr/types/wlr_xcursor_manager.h>
+ #include "gesture.h"
++#include "sway/desktop/plasma_shell.h"
+ #include "sway/desktop/transaction.h"
+ #include "sway/input/cursor.h"
+ #include "sway/input/seat.h"
+@@ -236,6 +237,7 @@ static void handle_tablet_tool_tip(struct sway_seat *seat,
+ 		node->sway_container : NULL;
+ 
+ 	struct wlr_layer_surface_v1 *layer;
++	struct sway_plasma_window *plasma_window;
+ #if WLR_HAS_XWAYLAND
+ 	struct wlr_xwayland_surface *xsurface;
+ #endif
+@@ -244,6 +246,9 @@ static void handle_tablet_tool_tip(struct sway_seat *seat,
+ 		// Handle tapping a layer surface
+ 		seat_set_focus_layer(seat, layer);
+ 		transaction_commit_dirty();
++	} else if ((plasma_window = sway_plasma_window_from_surface(surface))) {
++		// Handle tapping a Plasma window
++		sway_plasma_window_focus(plasma_window, seat);
+ 	} else if (cont) {
+ 		bool is_floating_or_child = container_is_floating_or_child(cont);
+ 		bool is_fullscreen_or_child = container_is_fullscreen_or_child(cont);
+@@ -382,9 +387,17 @@ static void handle_button(struct sway_seat *seat, uint32_t time_msec,
+ 	// Handle clicking a layer surface and its popups/subsurfaces
+ 	struct wlr_layer_surface_v1 *layer = NULL;
+ 	if ((layer = toplevel_layer_surface_from_surface(surface))) {
++		struct sway_plasma_window *focused = sway_plasma_shell_get_focus(seat);
+ 		if (layer->current.keyboard_interactive) {
+ 			seat_set_focus_layer(seat, layer);
+ 			transaction_commit_dirty();
++		} else if (focused && state == WL_POINTER_BUTTON_STATE_PRESSED &&
++				wl_resource_get_client(focused->toplevel->resource) !=
++				wl_resource_get_client(layer->resource)) {
++			// Clicking e.g. a bar closes the popup. Clicking a panel of the
++			// same client doesn't, because the client handles that itself.
++			sway_plasma_shell_unfocus(seat);
++			transaction_commit_dirty();
+ 		}
+ 		if (state == WL_POINTER_BUTTON_STATE_PRESSED) {
+ 			seatop_begin_down_on_surface(seat, surface, sx, sy);
+@@ -393,6 +406,18 @@ static void handle_button(struct sway_seat *seat, uint32_t time_msec,
+ 		return;
+ 	}
+ 
++	// Handle clicking a Plasma window and its popups/subsurfaces
++	struct sway_plasma_window *plasma_window =
++		sway_plasma_window_from_surface(surface);
++	if (plasma_window) {
++		if (state == WL_POINTER_BUTTON_STATE_PRESSED) {
++			sway_plasma_window_focus(plasma_window, seat);
++			seatop_begin_down_on_surface(seat, surface, sx, sy);
++		}
++		seat_pointer_notify_button(seat, time_msec, button, state);
++		return;
++	}
++
+ 	// Handle tiling resize via border
+ 	if (cont && resize_edge && button == BTN_LEFT &&
+ 			state == WL_POINTER_BUTTON_STATE_PRESSED && !is_floating) {
+@@ -537,6 +562,13 @@ static void handle_button(struct sway_seat *seat, uint32_t time_msec,
+ 
+ static void check_focus_follows_mouse(struct sway_seat *seat,
+ 		struct seatop_default_event *e, struct sway_node *hovered_node) {
++	// An applet popup is closed when it loses the focus. Don't do that just
++	// because the cursor passes over something else on its way to the popup.
++	struct sway_plasma_window *plasma_window = sway_plasma_shell_get_focus(seat);
++	if (plasma_window && sway_plasma_window_is_popup(plasma_window)) {
++		return;
++	}
++
+ 	struct sway_node *focus = seat_get_focus(seat);
+ 
+ 	// This is the case if a layer-shell surface is hovered.
+diff --git a/sway/input/seatop_resize_plasma.c b/sway/input/seatop_resize_plasma.c
+new file mode 100644
+index 0000000..ad6283e
+--- /dev/null
++++ b/sway/input/seatop_resize_plasma.c
+@@ -0,0 +1,108 @@
++#include <float.h>
++#include <math.h>
++#include <stdlib.h>
++#include <wlr/types/wlr_cursor.h>
++#include <wlr/types/wlr_xcursor_manager.h>
++#include <wlr/types/wlr_xdg_shell.h>
++#include "sway/desktop/plasma_shell.h"
++#include "sway/input/cursor.h"
++#include "sway/input/seat.h"
++
++struct seatop_resize_plasma_event {
++	struct sway_seat *seat;
++	struct sway_plasma_window *window;
++	double ref_lx, ref_ly; // cursor's x/y at start of op
++	int ref_width, ref_height; // window's size at start of op
++
++	struct wl_listener window_unmap;
++};
++
++static void handle_button(struct sway_seat *seat, uint32_t time_msec,
++		struct wlr_input_device *device, uint32_t button,
++		enum wl_pointer_button_state state) {
++	if (seat->cursor->pressed_button_count == 0) {
++		seatop_begin_default(seat);
++	}
++}
++
++static double clamp_size(double size, int min, int max) {
++	size = fmin(size, max > 0 ? max : DBL_MAX);
++	return fmax(size, min > 0 ? min : 1);
++}
++
++static void handle_pointer_motion(struct sway_seat *seat, uint32_t time_msec) {
++	struct seatop_resize_plasma_event *e = seat->seatop_data;
++	struct wlr_xdg_toplevel *toplevel = e->window->toplevel;
++	enum wlr_edges edges = e->window->resize_edges;
++
++	double width = e->ref_width;
++	double height = e->ref_height;
++	double dx = seat->cursor->cursor->x - e->ref_lx;
++	double dy = seat->cursor->cursor->y - e->ref_ly;
++	if (edges & WLR_EDGE_LEFT) {
++		width -= dx;
++	} else if (edges & WLR_EDGE_RIGHT) {
++		width += dx;
++	}
++	if (edges & WLR_EDGE_TOP) {
++		height -= dy;
++	} else if (edges & WLR_EDGE_BOTTOM) {
++		height += dy;
++	}
++
++	const struct wlr_xdg_toplevel_state *state = &toplevel->current;
++	wlr_xdg_toplevel_set_size(toplevel,
++		clamp_size(width, state->min_width, state->max_width),
++		clamp_size(height, state->min_height, state->max_height));
++}
++
++static void handle_end(struct sway_seat *seat) {
++	struct seatop_resize_plasma_event *e = seat->seatop_data;
++	e->window->resize_edges = WLR_EDGE_NONE;
++	if (e->window->toplevel->base->initialized) {
++		wlr_xdg_toplevel_set_resizing(e->window->toplevel, false);
++	}
++	wl_list_remove(&e->window_unmap.link);
++}
++
++static void handle_window_unmap(struct wl_listener *listener, void *data) {
++	struct seatop_resize_plasma_event *e =
++		wl_container_of(listener, e, window_unmap);
++	seatop_begin_default(e->seat);
++}
++
++static const struct sway_seatop_impl seatop_impl = {
++	.button = handle_button,
++	.pointer_motion = handle_pointer_motion,
++	.end = handle_end,
++};
++
++void seatop_begin_resize_plasma_window(struct sway_seat *seat,
++		struct sway_plasma_window *window, enum wlr_edges edges) {
++	if (edges == WLR_EDGE_NONE || window->resize_edges != WLR_EDGE_NONE) {
++		return;
++	}
++	seatop_end(seat);
++
++	struct seatop_resize_plasma_event *e = calloc(1, sizeof(*e));
++	if (!e) {
++		return;
++	}
++	e->seat = seat;
++	e->window = window;
++	e->ref_lx = seat->cursor->cursor->x;
++	e->ref_ly = seat->cursor->cursor->y;
++	e->ref_width = window->width;
++	e->ref_height = window->height;
++	e->window_unmap.notify = handle_window_unmap;
++	wl_signal_add(&window->events.unmap, &e->window_unmap);
++
++	seat->seatop_impl = &seatop_impl;
++	seat->seatop_data = e;
++
++	window->resize_edges = edges;
++	wlr_xdg_toplevel_set_resizing(window->toplevel, true);
++
++	cursor_set_image(seat->cursor, wlr_xcursor_get_resize_name(edges), NULL);
++	wlr_seat_pointer_notify_clear_focus(seat->wlr_seat);
++}
+diff --git a/sway/input/text_input.c b/sway/input/text_input.c
+index 69605a5..a1464c5 100644
+--- a/sway/input/text_input.c
++++ b/sway/input/text_input.c
+@@ -8,6 +8,7 @@
+ #include "sway/output.h"
+ #include "sway/input/text_input.h"
+ #include "sway/input/text_input_popup.h"
++#include "sway/desktop/plasma_shell.h"
+ #include "sway/layers.h"
+ #include "sway/server.h"
+ #include <wlr/types/wlr_session_lock_v1.h>
+@@ -170,8 +171,10 @@ static void constrain_popup(struct sway_input_popup *popup) {
+ 		parent.width = view->geometry.width;
+ 		parent.height = view->geometry.height;
+ 		geo = view->geometry;
+-	} else {
++	} else if (popup->fixed_output) {
+ 		output = popup->fixed_output;
++	} else {
++		output = wlr_output_layout_output_at(root->output_layout, parent.x, parent.y);
+ 	}
+ 
+ 	struct wlr_box output_box;
+@@ -429,6 +432,8 @@ static void input_popup_set_focus(struct sway_input_popup *popup,
+ 		wlr_layer_surface_v1_try_from_wlr_surface(surface);
+ 	struct wlr_session_lock_surface_v1 *lock_surface =
+ 		wlr_session_lock_surface_v1_try_from_wlr_surface(surface);
++	struct sway_plasma_window *plasma_window =
++		sway_plasma_window_from_surface(surface);
+ 
+ 	struct wlr_scene_tree *relative_parent;
+ 	if (layer_surface) {
+@@ -465,6 +470,11 @@ static void input_popup_set_focus(struct sway_input_popup *popup,
+ 		// surface. Layer surfaces get destroyed as part of the output being
+ 		// destroyed, thus also trickling down to popups.
+ 		popup->fixed_output = lock->layer_surface->output;
++	} else if (plasma_window) {
++		wl_signal_add(&plasma_window->events.unmap, &popup->focused_surface_unmap);
++		relative_parent = plasma_window->tree;
++		popup->desc.view = NULL;
++		popup->fixed_output = NULL;
+ 	} else {
+ 		struct sway_view *view = view_from_wlr_surface(surface);
+ 		// In the future there may be other shells been added, so we also need to check here.
+diff --git a/sway/meson.build b/sway/meson.build
+index 5bb7adc..25f50f8 100644
+--- a/sway/meson.build
++++ b/sway/meson.build
+@@ -19,6 +19,7 @@ sway_sources = files(
+ 	'desktop/kde_output_order_v1.c',
+ 	'desktop/layer_shell.c',
+ 	'desktop/output.c',
++	'desktop/plasma_shell.c',
+ 	'desktop/tearing.c',
+ 	'desktop/transaction.c',
+ 	'desktop/xdg_shell.c',
+@@ -33,6 +34,7 @@ sway_sources = files(
+ 	'input/seatop_move_floating.c',
+ 	'input/seatop_move_tiling.c',
+ 	'input/seatop_resize_floating.c',
++	'input/seatop_resize_plasma.c',
+ 	'input/seatop_resize_tiling.c',
+ 	'input/switch.c',
+ 	'input/tablet.c',
+diff --git a/sway/server.c b/sway/server.c
+index 034c290..3769ea9 100644
+--- a/sway/server.c
++++ b/sway/server.c
+@@ -59,6 +59,7 @@
+ #include "sway/config.h"
+ #include "sway/desktop/idle_inhibit_v1.h"
+ #include "sway/desktop/kde_output_order_v1.h"
++#include "sway/desktop/plasma_shell.h"
+ #include "sway/input/input-manager.h"
+ #include "sway/output.h"
+ #include "sway/server.h"
+@@ -129,7 +130,8 @@ static bool is_privileged(const struct wl_global *global) {
+ 		global == server.input->transient_seat_manager->global ||
+ 		global == server.xdg_output_manager_v1->global ||
+ 		global == server.workspace_manager_v1->global ||
+-		global == server.kde_output_order_v1->global;
++		global == server.kde_output_order_v1->global ||
++		global == server.plasma_shell->global;
+ }
+ 
+ static bool filter_global(const struct wl_client *client,
+@@ -582,6 +584,12 @@ bool server_init(struct sway_server *server) {
+ 		return false;
+ 	}
+ 
++	server->plasma_shell = sway_plasma_shell_create(server->wl_display);
++	if (!server->plasma_shell) {
++		sway_log(SWAY_ERROR, "Failed to create Plasma shell");
++		return false;
++	}
++
+ 	struct wlr_xdg_foreign_registry *foreign_registry =
+ 		wlr_xdg_foreign_registry_create(server->wl_display);
+ 	if (!foreign_registry) {
+diff --git a/sway/tree/root.c b/sway/tree/root.c
+index cf7170a..79d7088 100644
+--- a/sway/tree/root.c
++++ b/sway/tree/root.c
+@@ -45,11 +45,16 @@ struct sway_root *root_create(struct wl_display *wl_display) {
+ 	root->layers.tiling = alloc_scene_tree(root->layer_tree, &failed);
+ 	root->layers.floating = alloc_scene_tree(root->layer_tree, &failed);
+ 	root->layers.shell_top = alloc_scene_tree(root->layer_tree, &failed);
++	root->layers.plasma_notification = alloc_scene_tree(root->layer_tree, &failed);
+ 	root->layers.fullscreen = alloc_scene_tree(root->layer_tree, &failed);
+ 	root->layers.fullscreen_global = alloc_scene_tree(root->layer_tree, &failed);
+ #if WLR_HAS_XWAYLAND
+ 	root->layers.unmanaged = alloc_scene_tree(root->layer_tree, &failed);
+ #endif
++	root->layers.plasma_popup = alloc_scene_tree(root->layer_tree, &failed);
++	root->layers.plasma_tooltip = alloc_scene_tree(root->layer_tree, &failed);
++	root->layers.plasma_critical = alloc_scene_tree(root->layer_tree, &failed);
++	root->layers.plasma_osd = alloc_scene_tree(root->layer_tree, &failed);
+ 	root->layers.shell_overlay = alloc_scene_tree(root->layer_tree, &failed);
+ 	root->layers.popup = alloc_scene_tree(root->layer_tree, &failed);
+ 	root->layers.seat = alloc_scene_tree(root->layer_tree, &failed);
+diff --git a/sway/xdg_activation_v1.c b/sway/xdg_activation_v1.c
+index fd60487..45b5038 100644
+--- a/sway/xdg_activation_v1.c
++++ b/sway/xdg_activation_v1.c
+@@ -1,6 +1,7 @@
+ #include <wlr/types/wlr_xdg_activation_v1.h>
+ #include <wlr/types/wlr_xdg_shell.h>
+ #include "sway/desktop/launcher.h"
++#include "sway/desktop/plasma_shell.h"
+ #include "sway/tree/view.h"
+ #include "sway/tree/workspace.h"
+ 
+@@ -37,6 +38,17 @@ void xdg_activation_v1_handle_request_activate(struct wl_listener *listener,
+ 		return;
+ 	}
+ 
++	struct sway_plasma_window *plasma_window =
++		sway_plasma_window_from_surface(xdg_surface->surface);
++	if (plasma_window) {
++		if (ctx->seat) {
++			sway_plasma_window_focus(plasma_window, ctx->seat);
++		} else if (ctx->token->seat && ctx->had_focused_surface) {
++			sway_plasma_window_focus(plasma_window, ctx->token->seat->data);
++		}
++		return;
++	}
++
+ 	// This is an activation request. If this context is internal we have ctx->seat.
+ 	if (ctx->seat) {
+ 		view_request_activate(view, ctx->seat);

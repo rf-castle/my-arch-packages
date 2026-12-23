@@ -1,0 +1,2339 @@
+diff --git a/include/sway/commands.h b/include/sway/commands.h
+index 8ba32ad..0e1e37e 100644
+--- a/include/sway/commands.h
++++ b/include/sway/commands.h
+@@ -6,6 +6,8 @@
+ #include "stringop.h"
+ 
+ struct sway_container;
++struct sway_node;
++struct sway_seat;
+ 
+ typedef struct cmd_results *sway_cmd(int argc, char **argv);
+ 
+@@ -82,6 +84,12 @@ struct cmd_results *cmd_results_new(enum cmd_status status, const char *error, .
+  * Frees a cmd_results object.
+  */
+ void free_cmd_results(struct cmd_results *results);
++/**
++ * Move a container like the move command does. The destination must not be in
++ * the hidden scratchpad.
++ */
++struct cmd_results *container_move_to_node(struct sway_container *container,
++		struct sway_node *destination, struct sway_seat *seat);
+ /**
+  * Serializes a list of cmd_results to a JSON string.
+  *
+diff --git a/include/sway/desktop/plasma_shell.h b/include/sway/desktop/plasma_shell.h
+index cb8e213..67cb326 100644
+--- a/include/sway/desktop/plasma_shell.h
++++ b/include/sway/desktop/plasma_shell.h
+@@ -70,6 +70,13 @@ struct sway_plasma_shell *sway_plasma_shell_create(struct wl_display *display);
+  */
+ bool sway_plasma_shell_wants_toplevel(struct wlr_xdg_toplevel *toplevel);
+ 
++/**
++ * Whether the client doesn't want a normal window to be in the task manager,
++ * or in the window switcher.
++ */
++bool sway_plasma_shell_skips_taskbar(struct wlr_surface *surface);
++bool sway_plasma_shell_skips_switcher(struct wlr_surface *surface);
++
+ /**
+  * Tell the client which scale to use for its first buffer.
+  */
+diff --git a/include/sway/desktop/plasma_window_management.h b/include/sway/desktop/plasma_window_management.h
+new file mode 100644
+index 0000000..f1669b7
+--- /dev/null
++++ b/include/sway/desktop/plasma_window_management.h
+@@ -0,0 +1,54 @@
++#ifndef _SWAY_DESKTOP_PLASMA_WINDOW_MANAGEMENT_H
++#define _SWAY_DESKTOP_PLASMA_WINDOW_MANAGEMENT_H
++#include <stdbool.h>
++#include <stdint.h>
++#include <wayland-server-core.h>
++#include "list.h"
++
++struct sway_view;
++
++/**
++ * org_kde_plasma_window_management: the list of windows for the task manager
++ * and the pager of plasmashell.
++ *
++ * The state of the windows isn't tracked by individual events. Whenever
++ * something may have changed, sway_plasma_window_management_schedule_update()
++ * is called, which compares all windows to what the clients know. This happens
++ * at most every PLASMA_UPDATE_INTERVAL milliseconds, and not at all as long as
++ * there are no clients.
++ */
++struct sway_plasma_window_management {
++	struct wl_global *global;
++	struct wl_list resources; // wl_resource_get_link()
++	struct wl_list toplevels; // sway_plasma_toplevel::link
++	list_t *stacking_order; // struct sway_plasma_toplevel *, bottom to top
++	bool stacking_order_changed; // a toplevel was removed from it
++	uint32_t last_id;
++
++	struct wl_event_source *idle; // NULL if not scheduled
++	struct wl_event_source *timer;
++	bool timer_armed;
++	int64_t last_update; // milliseconds
++
++	struct wl_listener display_destroy;
++};
++
++struct sway_plasma_toplevel;
++
++struct sway_plasma_window_management *sway_plasma_window_management_create(
++	struct wl_display *display);
++
++/**
++ * Must be called whenever a property of a window or of the tree has changed.
++ */
++void sway_plasma_window_management_schedule_update(void);
++
++/**
++ * Add a view to the list when it's mapped. Clients are told about it on the
++ * next update. Returns NULL on failure.
++ */
++struct sway_plasma_toplevel *sway_plasma_toplevel_create(struct sway_view *view);
++
++void sway_plasma_toplevel_destroy(struct sway_plasma_toplevel *toplevel);
++
++#endif
+diff --git a/include/sway/server.h b/include/sway/server.h
+index a9bedd1..4e93d02 100644
+--- a/include/sway/server.h
++++ b/include/sway/server.h
+@@ -132,6 +132,7 @@ struct sway_server {
+ 
+ 	struct sway_kde_output_order_v1 *kde_output_order_v1;
+ 	struct sway_plasma_shell *plasma_shell;
++	struct sway_plasma_window_management *plasma_window_management;
+ 
+ 	struct wl_list pending_launcher_ctxs; // launcher_ctx::link
+ 
+diff --git a/include/sway/tree/container.h b/include/sway/tree/container.h
+index 971b658..e2d3f2e 100644
+--- a/include/sway/tree/container.h
++++ b/include/sway/tree/container.h
+@@ -373,6 +373,12 @@ void container_arrange_title_bar(struct sway_container *con);
+ 
+ void container_update(struct sway_container *con);
+ 
++/**
++ * Change the border of a view like the border command does.
++ */
++void container_change_border(struct sway_container *con,
++	enum sway_container_border new_border);
++
+ /**
+  * tabs_opacity による、view の中身にだけ掛ける透過率の係数。
+  * tabbed/stacked の直下でない、または全画面なら 1。
+diff --git a/include/sway/tree/view.h b/include/sway/tree/view.h
+index a6137c4..2bebdf0 100644
+--- a/include/sway/tree/view.h
++++ b/include/sway/tree/view.h
+@@ -99,6 +99,7 @@ struct sway_view {
+ 
+ 	struct wlr_ext_foreign_toplevel_handle_v1 *ext_foreign_toplevel;
+ 
++	struct sway_plasma_toplevel *plasma_toplevel; // NULL if unmapped
+ 	struct wlr_foreign_toplevel_handle_v1 *foreign_toplevel;
+ 	struct wl_listener foreign_activate_request;
+ 	struct wl_listener foreign_fullscreen_request;
+diff --git a/protocols/meson.build b/protocols/meson.build
+index 112bf97..692c51c 100644
+--- a/protocols/meson.build
++++ b/protocols/meson.build
+@@ -13,6 +13,7 @@ protocols = [
+ 	wl_protocol_dir / 'unstable/xdg-output/xdg-output-unstable-v1.xml',
+ 	'kde-output-order-v1.xml',
+ 	'plasma-shell.xml',
++	'plasma-window-management.xml',
+ 	'wlr-layer-shell-unstable-v1.xml',
+ 	'wlr-output-power-management-unstable-v1.xml',
+ ]
+diff --git a/protocols/plasma-window-management.xml b/protocols/plasma-window-management.xml
+new file mode 100644
+index 0000000..b5a5565
+--- /dev/null
++++ b/protocols/plasma-window-management.xml
+@@ -0,0 +1,493 @@
++<?xml version="1.0" encoding="UTF-8"?>
++<protocol name="plasma_window_management">
++  <copyright><![CDATA[
++    SPDX-FileCopyrightText: 2013-2014 Pier Luigi Fiorini
++
++    SPDX-License-Identifier: LGPL-2.1-or-later
++  ]]></copyright>
++
++  <interface name="org_kde_plasma_window_management" version="23">
++    <description summary="application windows management">
++      This interface manages application windows.
++      It provides requests to show and hide the desktop and emits
++      an event every time a window is created so that the client can
++      use it to manage the window.
++
++      Only one client can bind this interface at a time.
++
++      This global must be bound with a version at least 17.
++
++      Warning! The protocol described in this file is a desktop environment
++      implementation detail. Regular clients must not use this protocol.
++      Backward incompatible changes may be added without bumping the major
++      version of the extension.
++    </description>
++
++    <enum name="state">
++      <entry name="active" value="0x1"/>
++      <entry name="minimized" value="0x2"/>
++      <entry name="maximized" value="0x4"/>
++      <entry name="fullscreen" value="0x8"/>
++      <entry name="keep_above" value="0x10"/>
++      <entry name="keep_below" value="0x20"/>
++      <entry name="on_all_desktops" value="0x40"/>
++      <entry name="demands_attention" value="0x80"/>
++      <entry name="closeable" value="0x100"/>
++      <entry name="minimizable" value="0x200"/>
++      <entry name="maximizable" value="0x400"/>
++      <entry name="fullscreenable" value="0x800"/>
++      <entry name="skiptaskbar" value="0x1000" since="2"/>
++      <entry name="shadeable" value="0x2000" since="3"/>
++      <entry name="shaded" value="0x4000" since="3"/>
++      <entry name="movable" value="0x8000" since="3"/>
++      <entry name="resizable" value="0x10000" since="3"/>
++      <entry name="virtual_desktop_changeable" value="0x20000" since="3"/>
++      <entry name="skipswitcher" value="0x40000" since="9"/>
++      <entry name="no_border" value="0x80000" since="19"/>
++      <entry name="can_set_no_border" value="0x100000" since="19"/>
++      <entry name="exclude_from_capture" value="0x200000" since="20"/>
++      <entry name="movable_across_screens" value="0x400000" since="22"/>
++    </enum>
++
++    <enum name="show_desktop">
++        <entry name="disabled" value="0"/>
++        <entry name="enabled" value="1"/>
++    </enum>
++
++    <request name="show_desktop">
++      <description summary="show/hide the desktop">
++        Tell the compositor to show/hide the desktop.
++      </description>
++      <arg name="state" type="uint" summary="requested state"/>
++    </request>
++
++    <request name="get_window">
++        <description summary="deprecated">Deprecated: use get_window_by_uuid</description>
++        <arg name="id" type="new_id" interface="org_kde_plasma_window"/>
++        <arg name="internal_window_id" type="uint" summary="The internal window id of the window to create"/>
++    </request>
++
++    <event name="show_desktop_changed">
++        <description summary="notify the client when the show desktop mode is entered/left">
++            This event will be sent whenever the show desktop mode changes. E.g. when it is entered
++            or left.
++
++            On binding the interface the current state is sent.
++        </description>
++      <arg name="state" type="uint" summary="new state"/>
++    </event>
++
++    <event name="window">
++      <description summary="notify the client that a window was mapped">
++        This event will be sent immediately after a window is mapped.
++      </description>
++      <arg name="id" type="uint" summary="Deprecated: internal window Id"/>
++    </event>
++
++    <event name="stacking_order_changed" since="11">
++      <description summary="notify the client when stacking order changed">
++        This event will be sent when stacking order changed and on bind.
++
++        With version 17 this event is deprecated and will no longer be sent.
++      </description>
++      <arg name="ids" type="array" summary="internal windows id array"/>
++    </event>
++
++    <request name="get_window_by_uuid" since="12">
++        <arg name="id" type="new_id" interface="org_kde_plasma_window"/>
++        <arg name="internal_window_uuid" type="string" summary="The internal window uuiid of the window to create"/>
++    </request>
++
++    <event name="stacking_order_uuid_changed" since="12">
++      <description summary="notify the client when stacking order changed">
++        This event will be sent when stacking order changed and on bind.
++
++        With version 17 this event is deprecated and will no longer be sent.
++      </description>
++      <arg name="uuids" type="string" summary="internal windows id ;-separated"/>
++    </event>
++
++    <event name="window_with_uuid" since="13">
++      <description summary="notify the client that a window was mapped">
++        This event will be sent immediately after a window is mapped.
++      </description>
++      <arg name="id" type="uint" summary="Deprecated: internal window Id"/>
++      <arg name="uuid" type="string" summary="internal window uuid"/>
++    </event>
++
++    <event name="stacking_order_changed_2" since="17">
++      <description summary="notify the client when stacking order changed">
++        This event will be sent when stacking order changed.
++      </description>
++    </event>
++
++    <request name="get_stacking_order" since="17">
++      <description summary="get the stacking order"/>
++      <arg name="stacking_order" type="new_id" interface="org_kde_plasma_stacking_order"/>
++    </request>
++  </interface>
++
++  <interface name="org_kde_plasma_window" version="23">
++    <description summary="interface to control application windows">
++      Manages and control an application window.
++
++      Only one client can bind this interface at a time.
++    </description>
++
++    <request name="set_state">
++      <description summary="set window state">
++        Set window state.
++
++        Values for state argument are described by org_kde_plasma_window_management.state
++        and can be used together in a bitfield. The flags bitfield describes which flags are
++        supposed to be set, the state bitfield the value for the set flags
++      </description>
++      <arg name="flags" type="uint" summary="bitfield of set state flags"/>
++      <arg name="state" type="uint" summary="bitfield of state flags"/>
++    </request>
++
++    <request name="set_virtual_desktop">
++      <description summary="map window on a virtual desktop">
++          Deprecated: use enter_virtual_desktop
++        Maps the window to a different virtual desktop.
++
++        To show the window on all virtual desktops, call the
++        org_kde_plasma_window.set_state request and specify a on_all_desktops
++        state in the bitfield.
++      </description>
++      <arg name="number" type="uint" summary="zero based virtual desktop number"/>
++    </request>
++
++    <request name="set_minimized_geometry">
++      <description summary="set the geometry for a taskbar entry">
++        Sets the geometry of the taskbar entry for this window.
++        The geometry is relative to a panel in particular.
++      </description>
++      <arg name="panel" type="object" interface="wl_surface"/>
++      <arg name="x" type="uint"/>
++      <arg name="y" type="uint"/>
++      <arg name="width" type="uint"/>
++      <arg name="height" type="uint"/>
++    </request>
++
++    <request name="unset_minimized_geometry">
++      <description summary="set the geometry for a taskbar entry">
++        Remove the task geometry information for a particular panel.
++      </description>
++      <arg name="panel" type="object" interface="wl_surface"/>
++    </request>
++
++  <!--
++    <request name="highlight">
++      <description summary="highlight the window">
++        Tell the compositor to highlight this window.
++      </description>
++    </request>
++  -->
++
++    <request name="close">
++      <description summary="close window">
++        Close this window.
++      </description>
++    </request>
++
++    <event name="title_changed">
++      <description summary="window title has been changed">
++        This event will be sent as soon as the window title is changed.
++      </description>
++      <arg name="title" type="string" summary="window title"/>
++    </event>
++
++    <event name="app_id_changed">
++      <description summary="application identifier has been changed">
++        This event will be sent as soon as the application
++        identifier is changed.
++      </description>
++      <arg name="app_id" type="string"/>
++    </event>
++
++    <event name="state_changed">
++      <description summary="window state has been changed">
++        This event will be sent as soon as the window state changes.
++
++        Values for state argument are described by org_kde_plasma_window_management.state.
++      </description>
++      <arg name="flags" type="uint" summary="bitfield of state flags"/>
++    </event>
++
++    <event name="virtual_desktop_changed">
++      <description summary="window was moved to another workspace">
++          DEPRECATED: use virtual_desktop_entered and virtual_desktop_left instead
++        This event will be sent when a window is moved to another
++        virtual desktop.
++
++        It is not sent if it becomes visible on all virtual desktops though.
++      </description>
++      <arg name="number" type="int" summary="zero based virtual desktop number"/>
++    </event>
++
++    <event name="themed_icon_name_changed">
++        <description summary="window's icon name changed">
++            This event will be sent whenever the themed icon name changes. May be null.
++        </description>
++        <arg name="name" type="string" summary="the new themed icon name"/>
++    </event>
++
++    <event name="unmapped">
++      <description summary="window's surface was unmapped">
++        This event will be sent immediately after the window is closed
++        and its surface is unmapped.
++      </description>
++    </event>
++
++    <request name="request_move" since="3">
++      <description summary="request move">
++        Request an interactive move for this window.
++      </description>
++    </request>
++
++    <request name="request_resize" since="3">
++      <description summary="request resize">
++        Request an interactive resize for this window.
++      </description>
++    </request>
++
++    <request name="destroy" type="destructor" since="4">
++      <description summary="remove resource for the org_kde_plasma_window">
++        Removes the resource bound for this org_kde_plasma_window.
++      </description>
++    </request>
++
++    <event name="initial_state" since="4">
++      <description summary="All initial known state is submitted">
++        This event will be sent immediately after all initial state been sent to the client.
++      </description>
++    </event>
++
++    <event name="parent_window" since="5">
++        <description summary="The parent window changed">
++            This event will be sent whenever the parent window of this org_kde_plasma_window changes.
++            The passed parent is another org_kde_plasma_window and this org_kde_plasma_window is a
++            transient window to the parent window. If the parent argument is null, this
++            org_kde_plasma_window does not have a parent window.
++        </description>
++        <arg name="parent" type="object" interface="org_kde_plasma_window" summary="The parent window" allow-null="true"/>
++    </event>
++
++    <event name="geometry" since="6">
++        <description summary="The geometry of this window in absolute coordinates">
++            This event will be sent whenever the window geometry of this org_kde_plasma_window changes.
++            The coordinates are in absolute coordinates of the windowing system.
++        </description>
++        <arg name="x" type="int" summary="x position of the org_kde_plasma_window"/>
++        <arg name="y" type="int" summary="y position of the org_kde_plasma_window"/>
++        <arg name="width" type="uint" summary="width of the org_kde_plasma_window"/>
++        <arg name="height" type="uint" summary="height of the org_kde_plasma_window"/>
++    </event>
++
++    <request name="get_icon" since="7">
++      <description summary="Requests to get the window icon">
++        The compositor will write the window icon into the provided file descriptor.
++        The data is a serialized QIcon with QDataStream.
++      </description>
++      <arg name="fd" type="fd" summary="file descriptor for the icon"/>
++    </request>
++
++    <event name="icon_changed" since="7">
++        <description summary="The icon of the window changed">
++            This event will be sent whenever the icon of the window changes, but there is no themed
++            icon name. Common examples are Xwayland windows which have a pixmap based icon.
++
++            The client can request the icon using get_icon.
++        </description>
++    </event>
++
++    <event name="pid_changed" since="8">
++      <description summary="process id of application owning the window has changed">
++        This event will be sent when the compositor has set the process id this window belongs to.
++        This should be set once before the initial_state is sent.
++      </description>
++      <arg name="pid" type="uint" summary="process id"/>
++    </event>
++
++
++
++
++    <request name="request_enter_virtual_desktop" since="8">
++      <description summary="map window on a virtual desktop">
++        Make the window enter a virtual desktop. A window can enter more
++        than one virtual desktop. if the id is empty or invalid, no action will be performed.
++      </description>
++      <arg name="id" type="string" summary="desktop id"/>
++    </request>
++
++    <request name="request_enter_new_virtual_desktop" since="8">
++      <description summary="map window on a virtual desktop">RFC: do this with an empty id to request_enter_virtual_desktop?
++        Make the window enter a new virtual desktop. If the server consents the request,
++        it will create a new virtual desktop and assign the window to it.
++      </description>
++    </request>
++
++    <request name="request_leave_virtual_desktop" since="8">
++      <description summary="remove a window from a virtual desktop">
++        Make the window exit a virtual desktop. If it exits all desktops it will be considered on all of them.
++      </description>
++      <arg name="id" type="string" summary="desktop id"/>
++    </request>
++
++    <event name="virtual_desktop_entered" since="8">
++      <description summary="the window entered a new virtual desktop">
++          This event will be sent when the window has entered a new virtual desktop. The window can be on more than one desktop, or none: then is considered on all of them.
++      </description>
++      <arg name="id" type="string" summary="desktop id"/>
++    </event>
++
++    <event name="virtual_desktop_left" since="8">
++      <description summary="the window left a virtual desktop">
++          This event will be sent when the window left a virtual desktop. If the window leaves all desktops, it can be considered on all.
++          If the window gets manually added on all desktops, the server has to send virtual_desktop_left for every previous desktop it was in for the window to be really considered on all desktops.
++      </description>
++      <arg name="is" type="string" summary="desktop id"/>
++    </event>
++
++    <!-- Version 10 additions -->
++
++    <event name="application_menu" since="10">
++      <description summary="notify the client that the current appmenu changed">
++          This event will be sent after the application menu
++          for the window has changed.
++      </description>
++      <arg name="service_name" type="string" />
++      <arg name="object_path" type="string" />
++    </event>
++
++    <request name="request_enter_activity" since="14">
++      <description summary="map window on an activity">
++        Make the window enter an activity. A window can enter more activity. If the id is empty or invalid, no action will be performed.
++      </description>
++      <arg name="id" type="string" summary="activity id"/>
++    </request>
++
++    <request name="request_leave_activity" since="14">
++      <description summary="remove a window from an activity">
++        Make the window exit a an activity. If it exits all activities it will be considered on all of them.
++      </description>
++      <arg name="id" type="string" summary="activity id"/>
++    </request>
++
++    <event name="activity_entered" since="14">
++      <description summary="the window entered an activity">
++        This event will be sent when the window has entered an activity. The window can be on more than one activity, or none: then is considered on all of them.
++      </description>
++      <arg name="id" type="string" summary="activity id"/>
++    </event>
++
++    <event name="activity_left" since="14">
++      <description summary="the window left an activity">
++        This event will be sent when the window left an activity. If the window leaves all activities, it will be considered on all.
++        If the window gets manually added on all activities, the server has to send activity_left for every previous activity it was in for the window to be really considered on all activities.
++      </description>
++      <arg name="id" type="string" summary="activity id"/>
++    </event>
++
++    <request name="send_to_output" since="15">
++     <description summary="send window to specified output">
++        Requests this window to be displayed in a specific output.
++      </description>
++      <arg name="output" type="object" interface="wl_output"/>
++    </request>
++
++    <event name="resource_name_changed" since="16">
++      <description summary="X11 resource name has changed">
++        This event will be sent when the X11 resource name of the window has changed.
++        This is only set for XWayland windows.
++      </description>
++      <arg name="resource_name" type="string" summary="resource name"/>
++    </event>
++
++    <event name="client_geometry" since="18">
++      <description summary="The client geometry (i.e. without decorations etc) of this window in absolute coordinates">
++        This event will be sent whenever the window geometry of this org_kde_plasma_window changes.
++        The coordinates are in absolute coordinates of the windowing system.
++      </description>
++      <arg name="x" type="int" summary="x position of the org_kde_plasma_window"/>
++      <arg name="y" type="int" summary="y position of the org_kde_plasma_window"/>
++      <arg name="width" type="uint" summary="width of the org_kde_plasma_window"/>
++      <arg name="height" type="uint" summary="height of the org_kde_plasma_window"/>
++    </event>
++
++    <event name="mapped" since="21">
++      <description summary="ready for painting">
++        Specifies that the window is ready for painting. A window can be
++        mapped some time later after getting created. This event may be sent
++        before or after the initial_state event.
++      </description>
++    </event>
++
++    <event name="resource_class_changed" since="23">
++      <description summary="X11 resource class has changed">
++        This event will be sent when the X11 resource class of the window has changed.
++        This is only set for XWayland windows.
++      </description>
++      <arg name="resource_class" type="string" summary="resource class"/>
++    </event>
++  </interface>
++
++  <interface name="org_kde_plasma_activation_feedback" version="1">
++    <description summary="activation feedback">
++      The activation manager interface provides a way to get notified
++      when an application is about to be activated.
++    </description>
++
++    <request name="destroy" type="destructor">
++      <description summary="destroy the activation manager object">
++        Destroy the activation manager object. The activation objects introduced
++        by this manager object will be unaffected.
++      </description>
++    </request>
++
++    <event name="activation">
++      <description summary="notify that an app is starting">
++        Will be issued when an app is set to be activated. It offers
++        an instance of org_kde_plasma_activation that will tell us the app_id
++        and the extent of the activation.
++      </description>
++      <arg name="id" type="new_id" interface="org_kde_plasma_activation"/>
++    </event>
++  </interface>
++
++  <interface name="org_kde_plasma_activation" version="1">
++    <request name="destroy" type="destructor">
++      <description summary="destroy the org_kde_plasma_activation object">
++        Notify the compositor that the org_kde_plasma_activation object will no
++        longer be used.
++      </description>
++    </request>
++
++    <event name="app_id">
++      <description summary="Offers the app_id"></description>
++      <arg name="app_id" type="string" summary="application id, as described in xdg_activation_v1"/>
++    </event>
++
++    <event name="finished">
++        <description summary="Notifies about activation finished, either by activation or because it got invalidated"></description>
++    </event>
++  </interface>
++
++  <interface name="org_kde_plasma_stacking_order" version="23">
++    <description summary="helper object for sending the stacking order">
++      When this object is created, the compositor sends a window event for
++      each window in the stacking order, and afterwards sends the done event
++      and destroys this object.
++    </description>
++
++    <event name="window">
++      <description summary="a window in the stacking order list"/>
++      <arg name="uuid" type="string" summary="window uuid"/>
++    </event>
++
++    <event name="done" type="destructor">
++      <description summary="marks the end of the list"/>
++    </event>
++  </interface>
++</protocol>
+diff --git a/sway/commands/border.c b/sway/commands/border.c
+index 7818fc9..77c0ac4 100644
+--- a/sway/commands/border.c
++++ b/sway/commands/border.c
+@@ -30,6 +30,15 @@ static void set_border(struct sway_container *con,
+ 	}
+ }
+ 
++void container_change_border(struct sway_container *con,
++		enum sway_container_border new_border) {
++	set_border(con, new_border);
++	if (container_is_floating(con)) {
++		container_set_geometry_from_content(con);
++	}
++	arrange_container(con);
++}
++
+ static void border_toggle(struct sway_container *con) {
+ 	if (con->view && con->view->using_csd) {
+ 		set_border(con, B_NONE);
+diff --git a/sway/commands/move.c b/sway/commands/move.c
+index 43fce0d..063c3fc 100644
+--- a/sway/commands/move.c
++++ b/sway/commands/move.c
+@@ -441,7 +441,6 @@ static struct cmd_results *cmd_move_container(bool no_auto_back_and_forth,
+ 	}
+ 
+ 	struct sway_seat *seat = config->handler_context.seat;
+-	struct sway_container *old_parent = container->pending.parent;
+ 	struct sway_workspace *old_ws = container->pending.workspace;
+ 	struct sway_output *old_output = old_ws ? old_ws->output : NULL;
+ 	struct sway_node *destination = NULL;
+@@ -534,6 +533,15 @@ static struct cmd_results *cmd_move_container(bool no_auto_back_and_forth,
+ 		return cmd_results_new(CMD_INVALID, "%s", expected_syntax);
+ 	}
+ 
++	return container_move_to_node(container, destination, seat);
++}
++
++struct cmd_results *container_move_to_node(struct sway_container *container,
++		struct sway_node *destination, struct sway_seat *seat) {
++	struct sway_container *old_parent = container->pending.parent;
++	struct sway_workspace *old_ws = container->pending.workspace;
++	struct sway_output *old_output = old_ws ? old_ws->output : NULL;
++
+ 	if (destination->type == N_CONTAINER &&
+ 			container_is_scratchpad_hidden(destination->sway_container)) {
+ 		return cmd_move_to_scratchpad();
+diff --git a/sway/commands/sticky.c b/sway/commands/sticky.c
+index 9b09a0f..449030b 100644
+--- a/sway/commands/sticky.c
++++ b/sway/commands/sticky.c
+@@ -1,6 +1,7 @@
+ #include <string.h>
+ #include <strings.h>
+ #include "sway/commands.h"
++#include "sway/desktop/plasma_window_management.h"
+ #include "sway/input/seat.h"
+ #include "sway/ipc-server.h"
+ #include "sway/output.h"
+@@ -24,6 +25,7 @@ struct cmd_results *cmd_sticky(int argc, char **argv) {
+ 	};
+ 
+ 	container->is_sticky = parse_boolean(argv[0], container->is_sticky);
++	sway_plasma_window_management_schedule_update();
+ 
+ 	if (container_is_sticky_or_child(container) &&
+ 			!container_is_scratchpad_hidden(container)) {
+diff --git a/sway/desktop/plasma_shell.c b/sway/desktop/plasma_shell.c
+index dd677b1..a404638 100644
+--- a/sway/desktop/plasma_shell.c
++++ b/sway/desktop/plasma_shell.c
+@@ -15,6 +15,7 @@
+ #include "log.h"
+ #include "plasma-shell-protocol.h"
+ #include "sway/desktop/plasma_shell.h"
++#include "sway/desktop/plasma_window_management.h"
+ #include "sway/desktop/transaction.h"
+ #include "sway/input/cursor.h"
+ #include "sway/input/input-manager.h"
+@@ -49,6 +50,7 @@ struct plasma_surface {
+ 	uint32_t role; // enum org_kde_plasma_surface_role
+ 	bool takes_focus;
+ 	bool open_under_cursor;
++	bool skip_taskbar, skip_switcher;
+ 
+ 	struct wlr_addon addon; // wlr_surface::addons
+ };
+@@ -226,7 +228,12 @@ static void surface_handle_set_panel_behavior(struct wl_client *client,
+ 
+ static void surface_handle_set_skip_taskbar(struct wl_client *client,
+ 		struct wl_resource *resource, uint32_t skip) {
+-	// Plasma windows are never announced as toplevels
++	// Normal windows use this too
++	struct plasma_surface *plasma_surface = wl_resource_get_user_data(resource);
++	if (plasma_surface) {
++		plasma_surface->skip_taskbar = skip;
++		sway_plasma_window_management_schedule_update();
++	}
+ }
+ 
+ static void surface_handle_panel_auto_hide(struct wl_client *client,
+@@ -247,7 +254,11 @@ static void surface_handle_set_panel_takes_focus(struct wl_client *client,
+ 
+ static void surface_handle_set_skip_switcher(struct wl_client *client,
+ 		struct wl_resource *resource, uint32_t skip) {
+-	// Plasma windows are never announced as toplevels
++	struct plasma_surface *plasma_surface = wl_resource_get_user_data(resource);
++	if (plasma_surface) {
++		plasma_surface->skip_switcher = skip;
++		sway_plasma_window_management_schedule_update();
++	}
+ }
+ 
+ static void surface_handle_open_under_cursor(struct wl_client *client,
+@@ -400,6 +411,16 @@ bool sway_plasma_shell_wants_toplevel(struct wlr_xdg_toplevel *toplevel) {
+ 		plasma_surface->open_under_cursor);
+ }
+ 
++bool sway_plasma_shell_skips_taskbar(struct wlr_surface *surface) {
++	struct plasma_surface *plasma_surface = plasma_surface_from_surface(surface);
++	return plasma_surface && plasma_surface->skip_taskbar;
++}
++
++bool sway_plasma_shell_skips_switcher(struct wlr_surface *surface) {
++	struct plasma_surface *plasma_surface = plasma_surface_from_surface(surface);
++	return plasma_surface && plasma_surface->skip_switcher;
++}
++
+ /*
+  * Placement
+  */
+diff --git a/sway/desktop/plasma_window_management.c b/sway/desktop/plasma_window_management.c
+new file mode 100644
+index 0000000..304d8c8
+--- /dev/null
++++ b/sway/desktop/plasma_window_management.c
+@@ -0,0 +1,1387 @@
++#include <cairo.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <inttypes.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/random.h>
++#include <time.h>
++#include <unistd.h>
++#include <wayland-server-core.h>
++#include <wlr/config.h>
++#include <wlr/types/wlr_cursor.h>
++#include <wlr/types/wlr_output.h>
++#include <wlr/types/wlr_xdg_shell.h>
++#include <wlr/util/box.h>
++#include <wlr/util/edges.h>
++#include "log.h"
++#include "plasma-window-management-protocol.h"
++#include "stringop.h"
++#include "sway/commands.h"
++#include "sway/config.h"
++#include "sway/desktop/plasma_shell.h"
++#include "sway/desktop/plasma_window_management.h"
++#include "sway/desktop/transaction.h"
++#include "sway/input/cursor.h"
++#include "sway/input/input-manager.h"
++#include "sway/input/seat.h"
++#include "sway/output.h"
++#include "sway/server.h"
++#include "sway/tree/arrange.h"
++#include "sway/tree/container.h"
++#include "sway/tree/root.h"
++#include "sway/tree/view.h"
++#include "sway/tree/workspace.h"
++#if WLR_HAS_XWAYLAND
++#include <wlr/xwayland.h>
++#endif
++
++#define PLASMA_WINDOW_MANAGEMENT_VERSION 21
++#define PLASMA_UPDATE_INTERVAL 50 // milliseconds
++
++// Wayland messages are limited to 4096 bytes. X11 window titles aren't.
++#define PLASMA_MAX_STRING 2048
++
++// The icon is written to a pipe without waiting for the client, so it must fit
++// into the default buffer
++#define PLASMA_MAX_ICON_BYTES 65536
++#define PLASMA_MAX_ICON_SIZE 128
++
++#define STATE(name) ORG_KDE_PLASMA_WINDOW_MANAGEMENT_STATE_##name
++
++enum plasma_toplevel_change {
++	CHANGE_TITLE = 1 << 0,
++	CHANGE_APP_ID = 1 << 1,
++	CHANGE_RESOURCE_NAME = 1 << 2,
++	CHANGE_PID = 1 << 3,
++	CHANGE_STATE = 1 << 4,
++	CHANGE_GEOMETRY = 1 << 5,
++	CHANGE_CLIENT_GEOMETRY = 1 << 6,
++	CHANGE_PARENT = 1 << 7,
++	CHANGE_ICON = 1 << 8,
++	CHANGE_ALL = (1 << 9) - 1,
++};
++
++struct plasma_toplevel_state {
++	char *title, *app_id;
++	char *resource_name; // only for Xwayland
++	pid_t pid;
++	uint32_t flags; // enum org_kde_plasma_window_management_state
++	struct wlr_box geometry; // including borders and the title bar
++	struct wlr_box client_geometry;
++	struct sway_plasma_toplevel *parent;
++};
++
++struct sway_plasma_toplevel {
++	struct sway_view *view;
++	uint32_t id;
++	char uuid[39];
++	bool announced; // whether the clients know about it
++	uint32_t changes; // plasma_toplevel_change, only used during an update
++	struct plasma_toplevel_state state; // what the clients know
++	struct wl_list resources; // plasma_toplevel_resource::link
++	struct wl_list link; // sway_plasma_window_management::toplevels
++
++#if WLR_HAS_XWAYLAND
++	bool icon_changed;
++	bool icon_loaded;
++	struct wl_array icon; // a serialized QIcon, empty if there is none
++
++	struct wl_listener set_icon;
++	struct wl_listener set_class;
++	struct wl_listener skip_taskbar;
++#endif
++	struct wl_listener set_parent;
++};
++
++/**
++ * A client may have several objects for the same toplevel.
++ */
++struct plasma_toplevel_resource {
++	struct wl_resource *resource;
++	struct wl_resource *manager; // where it came from, only for comparisons
++	struct sway_plasma_toplevel *toplevel; // NULL if it's gone
++	struct wl_list link; // sway_plasma_toplevel::resources
++};
++
++static int64_t get_time_msec(void) {
++	struct timespec now;
++	clock_gettime(CLOCK_MONOTONIC, &now);
++	return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
++}
++
++/*
++ * Icons of X11 windows
++ *
++ * Applications with a desktop file have an icon already. This is for the
++ * others, e.g. games running in Wine.
++ */
++
++#if WLR_HAS_XWAYLAND
++static bool buffer_add(struct wl_array *buffer, const void *data, size_t size) {
++	void *dst = wl_array_add(buffer, size);
++	if (!dst) {
++		return false;
++	}
++	memcpy(dst, data, size);
++	return true;
++}
++
++static bool buffer_add_u32(struct wl_array *buffer, uint32_t value) {
++	const uint8_t bytes[] = { value >> 24, value >> 16, value >> 8, value };
++	return buffer_add(buffer, bytes, sizeof(bytes));
++}
++
++static cairo_status_t buffer_add_png(void *closure, const unsigned char *data,
++		unsigned int length) {
++	return buffer_add(closure, data, length) ?
++		CAIRO_STATUS_SUCCESS : CAIRO_STATUS_NO_MEMORY;
++}
++
++/**
++ * Write an image in the format in which QDataStream stores a QIcon.
++ */
++static bool serialize_icon(struct wl_array *buffer, cairo_surface_t *image) {
++	static const char engine[] = "QPixmapIconEngine";
++	bool ok = buffer_add_u32(buffer, 2 * strlen(engine));
++	for (size_t i = 0; i < strlen(engine); ++i) {
++		const char utf16[2] = { 0, engine[i] };
++		ok = ok && buffer_add(buffer, utf16, sizeof(utf16));
++	}
++	return ok &&
++		buffer_add_u32(buffer, 1) && // number of images
++		buffer_add_u32(buffer, 1) && // the image isn't null
++		cairo_surface_write_to_png_stream(image, buffer_add_png, buffer) ==
++			CAIRO_STATUS_SUCCESS &&
++		buffer_add_u32(buffer, UINT32_MAX) && // no file name
++		buffer_add_u32(buffer, cairo_image_surface_get_width(image)) &&
++		buffer_add_u32(buffer, cairo_image_surface_get_height(image)) &&
++		buffer_add_u32(buffer, 0) && // QIcon::Normal
++		buffer_add_u32(buffer, 1); // QIcon::Off
++}
++
++/**
++ * Convert an image from _NET_WM_ICON and scale it down if necessary.
++ */
++static cairo_surface_t *create_icon_surface(const uint32_t *pixels,
++		uint32_t width, uint32_t height, uint32_t max_size) {
++	cairo_surface_t *image =
++		cairo_image_surface_create(CAIRO_FORMAT_ARGB32, width, height);
++	if (cairo_surface_status(image) != CAIRO_STATUS_SUCCESS) {
++		return image;
++	}
++	unsigned char *data = cairo_image_surface_get_data(image);
++	int stride = cairo_image_surface_get_stride(image);
++	for (uint32_t y = 0; y < height; ++y) {
++		uint32_t *row = (uint32_t *)(data + (size_t)y * stride);
++		for (uint32_t x = 0; x < width; ++x) {
++			// cairo wants premultiplied alpha
++			uint32_t pixel = pixels[(size_t)y * width + x];
++			uint32_t alpha = pixel >> 24;
++			row[x] = alpha << 24 |
++				((pixel >> 16 & 0xff) * alpha / 255) << 16 |
++				((pixel >> 8 & 0xff) * alpha / 255) << 8 |
++				(pixel & 0xff) * alpha / 255;
++		}
++	}
++	cairo_surface_mark_dirty(image);
++
++	uint32_t size = width > height ? width : height;
++	if (size <= max_size) {
++		return image;
++	}
++
++	double scale = (double)max_size / size;
++	int scaled_width = width * scale, scaled_height = height * scale;
++	cairo_surface_t *scaled = cairo_image_surface_create(CAIRO_FORMAT_ARGB32,
++		scaled_width > 0 ? scaled_width : 1, scaled_height > 0 ? scaled_height : 1);
++	cairo_t *cairo = cairo_create(scaled);
++	cairo_scale(cairo, scale, scale);
++	cairo_set_source_surface(cairo, image, 0, 0);
++	cairo_pattern_set_filter(cairo_get_source(cairo), CAIRO_FILTER_GOOD);
++	cairo_paint(cairo);
++	cairo_destroy(cairo);
++	cairo_surface_destroy(image);
++	return scaled;
++}
++
++static void toplevel_load_icon(struct sway_plasma_toplevel *toplevel) {
++	if (toplevel->icon_loaded) {
++		return;
++	}
++	toplevel->icon_loaded = true;
++	toplevel->icon.size = 0;
++
++	xcb_ewmh_get_wm_icon_reply_t reply;
++	if (toplevel->view->type != SWAY_VIEW_XWAYLAND ||
++			!wlr_xwayland_surface_fetch_icon(
++				toplevel->view->wlr_xwayland_surface, &reply)) {
++		return;
++	}
++
++	// The property is a list of images: width, height, pixels. Use the smallest
++	// one which is large enough, otherwise the largest one.
++	const uint32_t *values = xcb_get_property_value(reply._reply);
++	size_t length = xcb_get_property_value_length(reply._reply) / sizeof(*values);
++	const uint32_t *best = NULL;
++	uint32_t best_size = 0;
++	for (size_t i = 0; i + 2 < length;) {
++		uint32_t width = values[i], height = values[i + 1];
++		if (width == 0 || height == 0 || width > 4096 || height > 4096 ||
++				(size_t)width * height > length - i - 2) {
++			break;
++		}
++		uint32_t size = width > height ? width : height;
++		if (!best || (best_size < PLASMA_MAX_ICON_SIZE ?
++				size > best_size : size >= PLASMA_MAX_ICON_SIZE && size < best_size)) {
++			best = &values[i];
++			best_size = size;
++		}
++		i += 2 + (size_t)width * height;
++	}
++
++	for (uint32_t max = PLASMA_MAX_ICON_SIZE; best && max >= 32; max /= 2) {
++		cairo_surface_t *image =
++			create_icon_surface(&best[2], best[0], best[1], max);
++		toplevel->icon.size = 0;
++		bool ok = serialize_icon(&toplevel->icon, image);
++		cairo_surface_destroy(image);
++		if (ok && toplevel->icon.size <= PLASMA_MAX_ICON_BYTES) {
++			break;
++		}
++		toplevel->icon.size = 0;
++	}
++	free(reply._reply);
++}
++#endif
++
++/*
++ * State of a toplevel
++ */
++
++static struct sway_plasma_toplevel *get_parent(struct sway_view *view) {
++	struct sway_view *parent = NULL;
++	switch (view->type) {
++	case SWAY_VIEW_XDG_SHELL:;
++		struct wlr_xdg_toplevel *xdg_parent = view->wlr_xdg_toplevel->parent;
++		if (xdg_parent) {
++			struct sway_xdg_shell_view *xdg_shell_view = xdg_parent->base->data;
++			parent = xdg_shell_view ? &xdg_shell_view->view : NULL;
++		}
++		break;
++#if WLR_HAS_XWAYLAND
++	case SWAY_VIEW_XWAYLAND:;
++		struct wlr_xwayland_surface *xparent = view->wlr_xwayland_surface->parent;
++		if (xparent && xparent->surface) {
++			parent = view_from_wlr_surface(xparent->surface);
++		}
++		break;
++#endif
++	}
++	return parent && parent != view ? parent->plasma_toplevel : NULL;
++}
++
++static bool wants_skip_taskbar(struct sway_view *view) {
++#if WLR_HAS_XWAYLAND
++	if (view->type == SWAY_VIEW_XWAYLAND) {
++		return view->wlr_xwayland_surface->skip_taskbar;
++	}
++#endif
++	return sway_plasma_shell_skips_taskbar(view->surface);
++}
++
++static bool wants_skip_switcher(struct sway_view *view) {
++	return sway_plasma_shell_skips_switcher(view->surface);
++}
++
++/**
++ * Whether a view is the one the user works with. If a split container has the
++ * focus, it's the view in it which had the focus last.
++ */
++static bool is_active(struct sway_view *view) {
++	struct sway_seat *seat;
++	wl_list_for_each(seat, &server.input->seats, link) {
++		struct sway_node *focus = seat_get_focus(seat);
++		if (focus && focus->type == N_CONTAINER &&
++				seat_get_focus_inactive_view(seat, focus) == view->container) {
++			return true;
++		}
++	}
++	return false;
++}
++
++static uint32_t get_flags(struct sway_view *view) {
++	struct sway_container *con = view->container;
++	struct sway_container *top = container_toplevel_ancestor(con);
++	bool floating = container_is_floating(top);
++	bool hidden = container_is_scratchpad_hidden(top);
++	bool fullscreen = container_is_fullscreen_or_child(con);
++
++	uint32_t flags = STATE(CLOSEABLE) | STATE(FULLSCREENABLE);
++	if (is_active(view)) {
++		flags |= STATE(ACTIVE);
++	}
++	if (view_is_urgent(view)) {
++		flags |= STATE(DEMANDS_ATTENTION);
++	}
++	if (fullscreen) {
++		flags |= STATE(FULLSCREEN);
++	}
++	if (floating) {
++		// Floating windows are always above the tiling ones
++		flags |= STATE(KEEP_ABOVE);
++		if (!fullscreen && !hidden) {
++			flags |= STATE(MOVABLE) | STATE(RESIZABLE);
++		}
++	}
++	if (container_is_sticky(top)) {
++		flags |= STATE(ON_ALL_DESKTOPS);
++	}
++	if (top->scratchpad) {
++		// Only for windows the user has put into the scratchpad
++		flags |= STATE(MINIMIZABLE);
++		if (hidden) {
++			flags |= STATE(MINIMIZED);
++		}
++	}
++	flags |= STATE(CAN_SET_NO_BORDER);
++	if (con->pending.border == B_NONE) {
++		flags |= STATE(NO_BORDER);
++	}
++	if (wants_skip_taskbar(view)) {
++		flags |= STATE(SKIPTASKBAR);
++	}
++	if (wants_skip_switcher(view)) {
++		flags |= STATE(SKIPSWITCHER);
++	}
++	return flags;
++}
++
++static bool string_equal(const char *a, const char *b) {
++	return a && b ? strcmp(a, b) == 0 : a == b;
++}
++
++static uint32_t update_string(char **dst, const char *src, uint32_t change) {
++	size_t length = src ? strnlen(src, PLASMA_MAX_STRING) : 0;
++	if (length == PLASMA_MAX_STRING) {
++		// Don't cut a UTF-8 sequence
++		while (length > 0 && (src[length] & 0xc0) == 0x80) {
++			--length;
++		}
++	}
++	if (src ? *dst && strncmp(*dst, src, length) == 0 && !(*dst)[length] : !*dst) {
++		return 0;
++	}
++	free(*dst);
++	*dst = src ? strndup(src, length) : NULL;
++	return change;
++}
++
++/**
++ * Update what the clients should know, and return what has changed.
++ */
++static uint32_t toplevel_update_state(struct sway_plasma_toplevel *toplevel) {
++	struct plasma_toplevel_state *state = &toplevel->state;
++	struct sway_view *view = toplevel->view;
++	struct sway_container *con = view->container;
++
++	const char *app_id = view_get_app_id(view);
++	if (!app_id) {
++		app_id = view_get_class(view);
++	}
++	uint32_t changes =
++		update_string(&state->title, view_get_title(view), CHANGE_TITLE) |
++		update_string(&state->app_id, app_id, CHANGE_APP_ID) |
++		update_string(&state->resource_name, view_get_instance(view),
++			CHANGE_RESOURCE_NAME);
++
++	if (state->pid != view->pid) {
++		state->pid = view->pid;
++		changes |= CHANGE_PID;
++	}
++
++	uint32_t flags = get_flags(view);
++	if (state->flags != flags) {
++		state->flags = flags;
++		changes |= CHANGE_STATE;
++	}
++
++	struct wlr_box geometry = {
++		.x = con->pending.x,
++		.y = con->pending.y,
++		.width = con->pending.width > 0 ? con->pending.width : 0,
++		.height = con->pending.height > 0 ? con->pending.height : 0,
++	};
++	if (!wlr_box_equal(&state->geometry, &geometry)) {
++		state->geometry = geometry;
++		changes |= CHANGE_GEOMETRY;
++	}
++	struct wlr_box client_geometry = {
++		.x = con->pending.content_x,
++		.y = con->pending.content_y,
++		.width = con->pending.content_width > 0 ? con->pending.content_width : 0,
++		.height = con->pending.content_height > 0 ? con->pending.content_height : 0,
++	};
++	if (!wlr_box_equal(&state->client_geometry, &client_geometry)) {
++		state->client_geometry = client_geometry;
++		changes |= CHANGE_CLIENT_GEOMETRY;
++	}
++
++	struct sway_plasma_toplevel *parent = get_parent(view);
++	if (state->parent != parent) {
++		state->parent = parent;
++		changes |= CHANGE_PARENT;
++	}
++
++#if WLR_HAS_XWAYLAND
++	if (toplevel->icon_changed) {
++		toplevel->icon_changed = false;
++		toplevel->icon_loaded = false;
++		changes |= CHANGE_ICON;
++	}
++#endif
++	return changes;
++}
++
++static void toplevel_send_icon(struct sway_plasma_toplevel *toplevel,
++		struct wl_resource *resource) {
++	// These are the fallback icons of KWin
++	bool xwayland = false;
++#if WLR_HAS_XWAYLAND
++	xwayland = toplevel->view->type == SWAY_VIEW_XWAYLAND;
++#endif
++	org_kde_plasma_window_send_themed_icon_name_changed(resource,
++		xwayland ? "xorg" : "wayland");
++	if (xwayland && wl_resource_get_version(resource) >=
++			ORG_KDE_PLASMA_WINDOW_ICON_CHANGED_SINCE_VERSION) {
++		org_kde_plasma_window_send_icon_changed(resource);
++	}
++}
++
++/**
++ * Send the parent, using the object which came from the same manager.
++ */
++static void toplevel_send_parent(struct plasma_toplevel_resource *target) {
++	struct sway_plasma_toplevel *parent = target->toplevel->state.parent;
++	struct wl_resource *parent_resource = NULL;
++	if (parent) {
++		struct plasma_toplevel_resource *resource;
++		wl_list_for_each(resource, &parent->resources, link) {
++			if (resource->manager == target->manager &&
++					wl_resource_get_client(resource->resource) ==
++					wl_resource_get_client(target->resource)) {
++				parent_resource = resource->resource;
++				break;
++			}
++		}
++	}
++	org_kde_plasma_window_send_parent_window(target->resource, parent_resource);
++}
++
++static void toplevel_send(struct plasma_toplevel_resource *target,
++		uint32_t changes) {
++	struct sway_plasma_toplevel *toplevel = target->toplevel;
++	struct plasma_toplevel_state *state = &toplevel->state;
++	struct wl_resource *resource = target->resource;
++	int version = wl_resource_get_version(resource);
++
++	if (changes & CHANGE_APP_ID && state->app_id) {
++		org_kde_plasma_window_send_app_id_changed(resource, state->app_id);
++	}
++	if (changes & CHANGE_RESOURCE_NAME && state->resource_name && version >=
++			ORG_KDE_PLASMA_WINDOW_RESOURCE_NAME_CHANGED_SINCE_VERSION) {
++		org_kde_plasma_window_send_resource_name_changed(resource,
++			state->resource_name);
++	}
++	if (changes & CHANGE_PID && state->pid > 0 &&
++			version >= ORG_KDE_PLASMA_WINDOW_PID_CHANGED_SINCE_VERSION) {
++		org_kde_plasma_window_send_pid_changed(resource, state->pid);
++	}
++	if (changes & CHANGE_TITLE) {
++		org_kde_plasma_window_send_title_changed(resource,
++			state->title ? state->title : "");
++	}
++	if (changes & CHANGE_ICON) {
++		toplevel_send_icon(toplevel, resource);
++	}
++	if (changes & CHANGE_PARENT &&
++			version >= ORG_KDE_PLASMA_WINDOW_PARENT_WINDOW_SINCE_VERSION) {
++		toplevel_send_parent(target);
++	}
++	if (changes & CHANGE_STATE) {
++		org_kde_plasma_window_send_state_changed(resource, state->flags);
++	}
++	if (changes & CHANGE_GEOMETRY &&
++			version >= ORG_KDE_PLASMA_WINDOW_GEOMETRY_SINCE_VERSION) {
++		org_kde_plasma_window_send_geometry(resource, state->geometry.x,
++			state->geometry.y, state->geometry.width, state->geometry.height);
++	}
++	if (changes & CHANGE_CLIENT_GEOMETRY &&
++			version >= ORG_KDE_PLASMA_WINDOW_CLIENT_GEOMETRY_SINCE_VERSION) {
++		org_kde_plasma_window_send_client_geometry(resource,
++			state->client_geometry.x, state->client_geometry.y,
++			state->client_geometry.width, state->client_geometry.height);
++	}
++}
++
++/*
++ * Stacking order
++ */
++
++static void add_to_stacking_order(list_t *order, struct sway_container *con,
++		struct sway_seat *seat) {
++	if (con->view) {
++		struct sway_plasma_toplevel *toplevel = con->view->plasma_toplevel;
++		if (toplevel && toplevel->announced) {
++			list_add(order, toplevel);
++		}
++		return;
++	}
++	if (!con->pending.children) {
++		return;
++	}
++
++	// The visible tab is above the others
++	struct sway_node *active = seat_get_active_tiling_child(seat, &con->node);
++	for (int i = 0; i < con->pending.children->length; ++i) {
++		struct sway_container *child = con->pending.children->items[i];
++		if (&child->node != active) {
++			add_to_stacking_order(order, child, seat);
++		}
++	}
++	if (active) {
++		add_to_stacking_order(order, active->sway_container, seat);
++	}
++}
++
++static void add_workspace_to_stacking_order(list_t *order,
++		struct sway_workspace *workspace, struct sway_seat *seat) {
++	struct sway_container *fullscreen = workspace->fullscreen;
++	struct sway_node *active =
++		seat_get_active_tiling_child(seat, &workspace->node);
++	for (int i = 0; i < workspace->tiling->length; ++i) {
++		struct sway_container *con = workspace->tiling->items[i];
++		if (&con->node != active) {
++			add_to_stacking_order(order, con, seat);
++		}
++	}
++	if (active && active->type == N_CONTAINER) {
++		add_to_stacking_order(order, active->sway_container, seat);
++	}
++	for (int i = 0; i < workspace->floating->length; ++i) {
++		add_to_stacking_order(order, workspace->floating->items[i], seat);
++	}
++	if (fullscreen) {
++		// Move it to the top. Only its own dialogs are above it.
++		list_t *top = create_list();
++		add_to_stacking_order(top, fullscreen, seat);
++		for (int i = 0; i < workspace->floating->length; ++i) {
++			struct sway_container *floater = workspace->floating->items[i];
++			if (floater != fullscreen &&
++					container_is_transient_for(floater, fullscreen)) {
++				add_to_stacking_order(top, floater, seat);
++			}
++		}
++		for (int i = 0; i < top->length; ++i) {
++			list_move_to_end(order, top->items[i]);
++		}
++		list_free(top);
++	}
++}
++
++/**
++ * Get the announced toplevels from bottom to top: the scratchpad, the hidden
++ * workspaces, and then the visible ones.
++ */
++static list_t *get_stacking_order(void) {
++	struct sway_seat *seat = input_manager_current_seat();
++	list_t *order = create_list();
++	for (int i = 0; i < root->scratchpad->length; ++i) {
++		struct sway_container *con = root->scratchpad->items[i];
++		if (container_is_scratchpad_hidden(con)) {
++			add_to_stacking_order(order, con, seat);
++		}
++	}
++	for (int visible = 0; visible < 2; ++visible) {
++		for (int i = 0; i < root->outputs->length; ++i) {
++			struct sway_output *output = root->outputs->items[i];
++			struct sway_workspace *active = output_get_active_workspace(output);
++			for (int j = 0; j < output->workspaces->length; ++j) {
++				struct sway_workspace *workspace = output->workspaces->items[j];
++				if ((workspace == active) == visible) {
++					add_workspace_to_stacking_order(order, workspace, seat);
++				}
++			}
++		}
++	}
++
++	// Without outputs, or with a global fullscreen container, some are missing
++	struct sway_plasma_toplevel *toplevel;
++	wl_list_for_each(toplevel, &server.plasma_window_management->toplevels, link) {
++		if (toplevel->announced && list_find(order, toplevel) == -1) {
++			list_add(order, toplevel);
++		}
++	}
++	return order;
++}
++
++static void send_stacking_order(struct sway_plasma_window_management *manager,
++		struct wl_resource *resource) {
++	int version = wl_resource_get_version(resource);
++	list_t *order = manager->stacking_order;
++	if (version >=
++			ORG_KDE_PLASMA_WINDOW_MANAGEMENT_STACKING_ORDER_CHANGED_2_SINCE_VERSION) {
++		org_kde_plasma_window_management_send_stacking_order_changed_2(resource);
++		return;
++	}
++	if (version >=
++			ORG_KDE_PLASMA_WINDOW_MANAGEMENT_STACKING_ORDER_CHANGED_SINCE_VERSION) {
++		struct wl_array ids;
++		wl_array_init(&ids);
++		for (int i = 0; i < order->length && i < PLASMA_MAX_STRING / 4; ++i) {
++			struct sway_plasma_toplevel *toplevel = order->items[i];
++			uint32_t *id = wl_array_add(&ids, sizeof(*id));
++			if (id) {
++				*id = toplevel->id;
++			}
++		}
++		org_kde_plasma_window_management_send_stacking_order_changed(resource, &ids);
++		wl_array_release(&ids);
++	}
++	if (version >=
++			ORG_KDE_PLASMA_WINDOW_MANAGEMENT_STACKING_ORDER_UUID_CHANGED_SINCE_VERSION) {
++		// This has to fit into one message, which is why version 17 replaced it
++		char uuids[PLASMA_MAX_STRING] = "";
++		size_t length = 0;
++		for (int i = 0; i < order->length; ++i) {
++			struct sway_plasma_toplevel *toplevel = order->items[i];
++			if (length + sizeof(toplevel->uuid) + 1 > sizeof(uuids)) {
++				break;
++			}
++			length += snprintf(uuids + length, sizeof(uuids) - length, "%s%s",
++				length > 0 ? ";" : "", toplevel->uuid);
++		}
++		org_kde_plasma_window_management_send_stacking_order_uuid_changed(
++			resource, uuids);
++	}
++}
++
++/*
++ * Updates
++ */
++
++static void send_toplevel(struct wl_resource *resource,
++		struct sway_plasma_toplevel *toplevel) {
++	if (wl_resource_get_version(resource) >=
++			ORG_KDE_PLASMA_WINDOW_MANAGEMENT_WINDOW_WITH_UUID_SINCE_VERSION) {
++		org_kde_plasma_window_management_send_window_with_uuid(resource,
++			toplevel->id, toplevel->uuid);
++	} else {
++		org_kde_plasma_window_management_send_window(resource, toplevel->id);
++	}
++}
++
++static void toplevel_send_changes(struct sway_plasma_toplevel *toplevel,
++		uint32_t changes) {
++	struct plasma_toplevel_resource *resource;
++	wl_list_for_each(resource, &toplevel->resources, link) {
++		toplevel_send(resource, toplevel->changes & changes);
++	}
++	toplevel->changes &= ~changes;
++}
++
++static void update(struct sway_plasma_window_management *manager) {
++	if (manager->idle) {
++		wl_event_source_remove(manager->idle);
++		manager->idle = NULL;
++	}
++	if (manager->timer_armed) {
++		wl_event_source_timer_update(manager->timer, 0);
++		manager->timer_armed = false;
++	}
++	manager->last_update = get_time_msec();
++
++	// Clients expect that a window is deactivated before another one is
++	// activated. The task manager would show both as active otherwise.
++	struct sway_plasma_toplevel *toplevel;
++	wl_list_for_each(toplevel, &manager->toplevels, link) {
++		toplevel->changes = toplevel_update_state(toplevel);
++		if (!(toplevel->state.flags & STATE(ACTIVE))) {
++			toplevel_send_changes(toplevel, CHANGE_STATE);
++		}
++	}
++
++	struct wl_resource *resource;
++	wl_list_for_each(toplevel, &manager->toplevels, link) {
++		if (!toplevel->announced) {
++			toplevel->announced = true;
++			wl_resource_for_each(resource, &manager->resources) {
++				send_toplevel(resource, toplevel);
++			}
++		}
++		toplevel_send_changes(toplevel, CHANGE_ALL);
++	}
++
++	list_t *order = get_stacking_order();
++	bool changed = manager->stacking_order_changed ||
++		order->length != manager->stacking_order->length;
++	manager->stacking_order_changed = false;
++	for (int i = 0; i < order->length && !changed; ++i) {
++		changed = order->items[i] != manager->stacking_order->items[i];
++	}
++	list_free(manager->stacking_order);
++	manager->stacking_order = order;
++	if (changed) {
++		wl_resource_for_each(resource, &manager->resources) {
++			send_stacking_order(manager, resource);
++		}
++	}
++}
++
++static void handle_idle(void *data) {
++	struct sway_plasma_window_management *manager = data;
++	manager->idle = NULL; // it's removed by the event loop
++	update(manager);
++}
++
++static int handle_timer(void *data) {
++	struct sway_plasma_window_management *manager = data;
++	manager->timer_armed = false;
++	update(manager);
++	return 0;
++}
++
++void sway_plasma_window_management_schedule_update(void) {
++	struct sway_plasma_window_management *manager =
++		server.plasma_window_management;
++	if (!manager || manager->idle || manager->timer_armed ||
++			wl_list_empty(&manager->resources)) {
++		return;
++	}
++	int64_t elapsed = get_time_msec() - manager->last_update;
++	if (elapsed >= PLASMA_UPDATE_INTERVAL || elapsed < 0) {
++		manager->idle =
++			wl_event_loop_add_idle(server.wl_event_loop, handle_idle, manager);
++	} else {
++		wl_event_source_timer_update(manager->timer,
++			PLASMA_UPDATE_INTERVAL - elapsed);
++		manager->timer_armed = true;
++	}
++}
++
++/*
++ * Requests for a toplevel
++ */
++
++static struct sway_view *view_from_resource(struct wl_resource *resource) {
++	struct plasma_toplevel_resource *toplevel_resource =
++		wl_resource_get_user_data(resource);
++	return toplevel_resource->toplevel ? toplevel_resource->toplevel->view : NULL;
++}
++
++/**
++ * Do the same as the focus command.
++ */
++static void activate_view(struct sway_view *view) {
++	struct sway_seat *seat = input_manager_current_seat();
++	struct sway_container *con = view->container;
++	if (container_is_scratchpad_hidden_or_child(con)) {
++		root_scratchpad_show(con);
++	}
++	struct sway_container *obstructing =
++		container_obstructing_fullscreen_container(con);
++	if (obstructing) {
++		container_fullscreen_disable(obstructing);
++		arrange_root();
++	}
++	seat_set_focus_container(seat, con);
++	seat_consider_warp_to_focus(seat);
++	container_raise_floating(con);
++}
++
++static void set_fullscreen(struct sway_view *view, bool enable) {
++	struct sway_container *con = view->container;
++	if (container_is_fullscreen_or_child(con) == enable ||
++			container_is_scratchpad_hidden_or_child(con)) {
++		return;
++	}
++	if (enable) {
++		container_set_fullscreen(con, FULLSCREEN_WORKSPACE);
++	} else {
++		while (con->pending.fullscreen_mode == FULLSCREEN_NONE) {
++			con = con->pending.parent;
++		}
++		container_fullscreen_disable(con);
++	}
++	arrange_root();
++}
++
++static void set_floating(struct sway_view *view, bool enable) {
++	// Floating containers are treated as a whole, like the floating command does
++	struct sway_container *con = view->container;
++	struct sway_container *top = container_toplevel_ancestor(con);
++	if (container_is_floating(top) == enable ||
++			container_is_scratchpad_hidden(top)) {
++		return;
++	}
++	con = enable ? con : top;
++	container_set_floating(con, enable);
++	if (con->pending.workspace) {
++		arrange_workspace(con->pending.workspace);
++	}
++}
++
++static void set_no_border(struct sway_view *view, bool enable) {
++	struct sway_container *con = view->container;
++	if ((con->pending.border == B_NONE) == enable) {
++		return;
++	}
++	enum sway_container_border border = B_NONE;
++	if (!enable) {
++		border = container_is_floating(con) ?
++			config->floating_border : config->border;
++		if (border == B_NONE) {
++			border = B_NORMAL;
++		}
++	}
++	container_change_border(con, border);
++}
++
++static void toplevel_handle_set_state(struct wl_client *client,
++		struct wl_resource *resource, uint32_t flags, uint32_t state) {
++	struct sway_view *view = view_from_resource(resource);
++	if (!view) {
++		return;
++	}
++
++	struct sway_container *top = container_toplevel_ancestor(view->container);
++	if (flags & STATE(MINIMIZED) && top->scratchpad) {
++		bool hidden = container_is_scratchpad_hidden(top);
++		if (state & STATE(MINIMIZED) && !hidden) {
++			root_scratchpad_hide(top);
++		} else if (!(state & STATE(MINIMIZED)) && hidden) {
++			root_scratchpad_show(top);
++		}
++	}
++	if (flags & STATE(FULLSCREEN)) {
++		set_fullscreen(view, state & STATE(FULLSCREEN));
++	}
++	if (flags & STATE(KEEP_ABOVE)) {
++		set_floating(view, state & STATE(KEEP_ABOVE));
++	}
++	if (flags & STATE(NO_BORDER)) {
++		set_no_border(view, state & STATE(NO_BORDER));
++	}
++	if (flags & state & STATE(ACTIVE)) {
++		activate_view(view);
++	}
++	transaction_commit_dirty();
++}
++
++static void toplevel_handle_set_virtual_desktop(struct wl_client *client,
++		struct wl_resource *resource, uint32_t number) {
++	// Deprecated, no longer has any effect
++}
++
++static void toplevel_handle_set_minimized_geometry(struct wl_client *client,
++		struct wl_resource *resource, struct wl_resource *panel,
++		uint32_t x, uint32_t y, uint32_t width, uint32_t height) {
++	// This is for an animation
++}
++
++static void toplevel_handle_unset_minimized_geometry(struct wl_client *client,
++		struct wl_resource *resource, struct wl_resource *panel) {
++	// This is for an animation
++}
++
++static void toplevel_handle_close(struct wl_client *client,
++		struct wl_resource *resource) {
++	struct sway_view *view = view_from_resource(resource);
++	if (view) {
++		view_close(view);
++	}
++}
++
++/**
++ * Focus the view and put the cursor onto its floating container. Returns NULL
++ * if the user can't move it with the cursor.
++ */
++static struct sway_container *prepare_move(struct sway_view *view,
++		struct sway_cursor *cursor, bool corner) {
++	struct sway_container *con = container_toplevel_ancestor(view->container);
++	if (!container_is_floating(con) || container_is_scratchpad_hidden(con) ||
++			container_is_fullscreen_or_child(view->container)) {
++		return NULL;
++	}
++	activate_view(view);
++
++	struct wlr_box box;
++	container_get_box(con, &box);
++	if (corner) {
++		wlr_cursor_warp(cursor->cursor, NULL, box.x + box.width, box.y + box.height);
++	} else if (!wlr_box_contains_point(&box, cursor->cursor->x, cursor->cursor->y)) {
++		wlr_cursor_warp(cursor->cursor, NULL,
++			box.x + box.width / 2.0, box.y + box.height / 2.0);
++	}
++	return con;
++}
++
++static void toplevel_handle_request_move(struct wl_client *client,
++		struct wl_resource *resource) {
++	struct sway_view *view = view_from_resource(resource);
++	struct sway_seat *seat = input_manager_current_seat();
++	struct sway_container *con =
++		view ? prepare_move(view, seat->cursor, false) : NULL;
++	if (con) {
++		// It ends when a button is released
++		seatop_begin_move_floating(seat, con);
++		transaction_commit_dirty();
++	}
++}
++
++static void toplevel_handle_request_resize(struct wl_client *client,
++		struct wl_resource *resource) {
++	struct sway_view *view = view_from_resource(resource);
++	struct sway_seat *seat = input_manager_current_seat();
++	struct sway_container *con =
++		view ? prepare_move(view, seat->cursor, true) : NULL;
++	if (con) {
++		seatop_begin_resize_floating(seat, con, WLR_EDGE_BOTTOM | WLR_EDGE_RIGHT);
++		transaction_commit_dirty();
++	}
++}
++
++static void toplevel_handle_destroy(struct wl_client *client,
++		struct wl_resource *resource) {
++	wl_resource_destroy(resource);
++}
++
++static void toplevel_handle_get_icon(struct wl_client *client,
++		struct wl_resource *resource, int32_t fd) {
++#if WLR_HAS_XWAYLAND
++	struct plasma_toplevel_resource *toplevel_resource =
++		wl_resource_get_user_data(resource);
++	struct sway_plasma_toplevel *toplevel = toplevel_resource->toplevel;
++	if (toplevel) {
++		toplevel_load_icon(toplevel);
++		int flags = fcntl(fd, F_GETFL);
++		if (toplevel->icon.size > 0 && flags != -1 &&
++				fcntl(fd, F_SETFL, flags | O_NONBLOCK) != -1 &&
++				write(fd, toplevel->icon.data, toplevel->icon.size) !=
++					(ssize_t)toplevel->icon.size) {
++			sway_log(SWAY_DEBUG, "Failed to send the icon of a window");
++		}
++	}
++#endif
++	close(fd);
++}
++
++static void toplevel_handle_request_enter_virtual_desktop(
++		struct wl_client *client, struct wl_resource *resource, const char *id) {
++	// There are no virtual desktops
++}
++
++static void toplevel_handle_request_enter_new_virtual_desktop(
++		struct wl_client *client, struct wl_resource *resource) {
++	// There are no virtual desktops
++}
++
++static void toplevel_handle_request_leave_virtual_desktop(
++		struct wl_client *client, struct wl_resource *resource, const char *id) {
++	// There are no virtual desktops
++}
++
++static void toplevel_handle_request_enter_activity(struct wl_client *client,
++		struct wl_resource *resource, const char *id) {
++	// All windows are on all activities
++}
++
++static void toplevel_handle_request_leave_activity(struct wl_client *client,
++		struct wl_resource *resource, const char *id) {
++	// All windows are on all activities
++}
++
++static void toplevel_handle_send_to_output(struct wl_client *client,
++		struct wl_resource *resource, struct wl_resource *output_resource) {
++	struct sway_view *view = view_from_resource(resource);
++	struct wlr_output *wlr_output = wlr_output_from_resource(output_resource);
++	struct sway_output *output = wlr_output ? wlr_output->data : NULL;
++	if (!view || !output || !output->enabled) {
++		return;
++	}
++
++	struct sway_container *con = view->container;
++	if (container_is_floating_or_child(con)) {
++		con = container_toplevel_ancestor(con);
++	}
++	if (container_is_fullscreen_or_child(con) &&
++			con->pending.fullscreen_mode != FULLSCREEN_WORKSPACE) {
++		return;
++	}
++	if (con->pending.workspace && con->pending.workspace->output == output) {
++		return;
++	}
++	struct sway_seat *seat = input_manager_current_seat();
++	free_cmd_results(container_move_to_node(con,
++		seat_get_focus_inactive(seat, &output->node), seat));
++	transaction_commit_dirty();
++}
++
++static const struct org_kde_plasma_window_interface toplevel_impl = {
++	.set_state = toplevel_handle_set_state,
++	.set_virtual_desktop = toplevel_handle_set_virtual_desktop,
++	.set_minimized_geometry = toplevel_handle_set_minimized_geometry,
++	.unset_minimized_geometry = toplevel_handle_unset_minimized_geometry,
++	.close = toplevel_handle_close,
++	.request_move = toplevel_handle_request_move,
++	.request_resize = toplevel_handle_request_resize,
++	.destroy = toplevel_handle_destroy,
++	.get_icon = toplevel_handle_get_icon,
++	.request_enter_virtual_desktop = toplevel_handle_request_enter_virtual_desktop,
++	.request_enter_new_virtual_desktop =
++		toplevel_handle_request_enter_new_virtual_desktop,
++	.request_leave_virtual_desktop = toplevel_handle_request_leave_virtual_desktop,
++	.request_enter_activity = toplevel_handle_request_enter_activity,
++	.request_leave_activity = toplevel_handle_request_leave_activity,
++	.send_to_output = toplevel_handle_send_to_output,
++};
++
++static void toplevel_handle_resource_destroy(struct wl_resource *resource) {
++	struct plasma_toplevel_resource *toplevel_resource =
++		wl_resource_get_user_data(resource);
++	wl_list_remove(&toplevel_resource->link);
++	free(toplevel_resource);
++}
++
++/*
++ * Toplevels
++ */
++
++static void generate_uuid(char uuid[static 39]) {
++	uint8_t b[16];
++	if (getrandom(b, sizeof(b), 0) != sizeof(b)) {
++		sway_log_errno(SWAY_ERROR, "getrandom failed");
++		// It must be unique, but not unpredictable
++		static uint64_t counter = 0;
++		int64_t values[2] = { get_time_msec(), ++counter };
++		memcpy(b, values, sizeof(b));
++	}
++	b[6] = (b[6] & 0x0f) | 0x40; // version 4
++	b[8] = (b[8] & 0x3f) | 0x80; // variant
++	snprintf(uuid, 39, "{%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-"
++		"%02x%02x%02x%02x%02x%02x}", b[0], b[1], b[2], b[3], b[4], b[5], b[6],
++		b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]);
++}
++
++static void handle_set_parent(struct wl_listener *listener, void *data) {
++	sway_plasma_window_management_schedule_update();
++}
++
++#if WLR_HAS_XWAYLAND
++static void handle_set_icon(struct wl_listener *listener, void *data) {
++	struct sway_plasma_toplevel *toplevel =
++		wl_container_of(listener, toplevel, set_icon);
++	toplevel->icon_changed = true;
++	sway_plasma_window_management_schedule_update();
++}
++
++static void handle_set_class(struct wl_listener *listener, void *data) {
++	sway_plasma_window_management_schedule_update();
++}
++
++static void handle_skip_taskbar(struct wl_listener *listener, void *data) {
++	sway_plasma_window_management_schedule_update();
++}
++#endif
++
++struct sway_plasma_toplevel *sway_plasma_toplevel_create(struct sway_view *view) {
++	struct sway_plasma_window_management *manager =
++		server.plasma_window_management;
++	struct sway_plasma_toplevel *toplevel = calloc(1, sizeof(*toplevel));
++	if (!manager || !toplevel) {
++		free(toplevel);
++		return NULL;
++	}
++	toplevel->view = view;
++	toplevel->id = ++manager->last_id;
++	generate_uuid(toplevel->uuid);
++	wl_list_init(&toplevel->resources);
++	wl_list_insert(manager->toplevels.prev, &toplevel->link);
++
++	toplevel->set_parent.notify = handle_set_parent;
++	switch (view->type) {
++	case SWAY_VIEW_XDG_SHELL:
++		wl_signal_add(&view->wlr_xdg_toplevel->events.set_parent,
++			&toplevel->set_parent);
++		break;
++#if WLR_HAS_XWAYLAND
++	case SWAY_VIEW_XWAYLAND:;
++		struct wlr_xwayland_surface *xsurface = view->wlr_xwayland_surface;
++		wl_signal_add(&xsurface->events.set_parent, &toplevel->set_parent);
++		toplevel->set_icon.notify = handle_set_icon;
++		wl_signal_add(&xsurface->events.set_icon, &toplevel->set_icon);
++		toplevel->set_class.notify = handle_set_class;
++		wl_signal_add(&xsurface->events.set_class, &toplevel->set_class);
++		toplevel->skip_taskbar.notify = handle_skip_taskbar;
++		wl_signal_add(&xsurface->events.request_skip_taskbar,
++			&toplevel->skip_taskbar);
++		break;
++#endif
++	}
++
++	sway_plasma_window_management_schedule_update();
++	return toplevel;
++}
++
++void sway_plasma_toplevel_destroy(struct sway_plasma_toplevel *toplevel) {
++	if (!toplevel) {
++		return;
++	}
++	struct sway_plasma_window_management *manager =
++		server.plasma_window_management;
++
++	struct plasma_toplevel_resource *resource, *tmp;
++	wl_list_for_each_safe(resource, tmp, &toplevel->resources, link) {
++		org_kde_plasma_window_send_unmapped(resource->resource);
++		resource->toplevel = NULL;
++		wl_list_remove(&resource->link);
++		wl_list_init(&resource->link);
++	}
++
++	struct sway_plasma_toplevel *child;
++	wl_list_for_each(child, &manager->toplevels, link) {
++		if (child->state.parent == toplevel) {
++			child->state.parent = NULL;
++			wl_list_for_each(resource, &child->resources, link) {
++				if (wl_resource_get_version(resource->resource) >=
++						ORG_KDE_PLASMA_WINDOW_PARENT_WINDOW_SINCE_VERSION) {
++					org_kde_plasma_window_send_parent_window(
++						resource->resource, NULL);
++				}
++			}
++		}
++	}
++
++	int index = list_find(manager->stacking_order, toplevel);
++	if (index != -1) {
++		list_del(manager->stacking_order, index);
++		manager->stacking_order_changed = true;
++		sway_plasma_window_management_schedule_update();
++	}
++
++	wl_list_remove(&toplevel->set_parent.link);
++#if WLR_HAS_XWAYLAND
++	if (toplevel->view->type == SWAY_VIEW_XWAYLAND) {
++		wl_list_remove(&toplevel->set_icon.link);
++		wl_list_remove(&toplevel->set_class.link);
++		wl_list_remove(&toplevel->skip_taskbar.link);
++	}
++	wl_array_release(&toplevel->icon);
++#endif
++	wl_list_remove(&toplevel->link);
++	free(toplevel->state.title);
++	free(toplevel->state.app_id);
++	free(toplevel->state.resource_name);
++	free(toplevel);
++}
++
++/*
++ * Global
++ */
++
++static void manager_handle_show_desktop(struct wl_client *client,
++		struct wl_resource *resource, uint32_t state) {
++	// Not supported
++}
++
++static void create_toplevel_resource(struct wl_client *client,
++		struct wl_resource *manager_resource, uint32_t id,
++		struct sway_plasma_toplevel *toplevel) {
++	struct plasma_toplevel_resource *resource = calloc(1, sizeof(*resource));
++	if (!resource) {
++		wl_client_post_no_memory(client);
++		return;
++	}
++	int version = wl_resource_get_version(manager_resource);
++	resource->resource = wl_resource_create(client,
++		&org_kde_plasma_window_interface, version, id);
++	if (!resource->resource) {
++		free(resource);
++		wl_client_post_no_memory(client);
++		return;
++	}
++	wl_list_init(&resource->link);
++	resource->manager = manager_resource;
++	wl_resource_set_implementation(resource->resource, &toplevel_impl,
++		resource, toplevel_handle_resource_destroy);
++
++	if (!toplevel) {
++		// The client asked for a window which was closed in the meantime
++		org_kde_plasma_window_send_unmapped(resource->resource);
++		return;
++	}
++
++	resource->toplevel = toplevel;
++	wl_list_insert(toplevel->resources.prev, &resource->link);
++	toplevel_send(resource, CHANGE_ALL & ~CHANGE_STATE);
++
++	// The task manager marks the parent of an active dialog as active, but only
++	// if the dialog is activated after its initial state
++	uint32_t flags = toplevel->state.flags;
++	bool delay_active = flags & STATE(ACTIVE) && toplevel->state.parent &&
++		version >= ORG_KDE_PLASMA_WINDOW_INITIAL_STATE_SINCE_VERSION;
++	org_kde_plasma_window_send_state_changed(resource->resource,
++		delay_active ? flags & ~STATE(ACTIVE) : flags);
++	if (version >= ORG_KDE_PLASMA_WINDOW_MAPPED_SINCE_VERSION) {
++		org_kde_plasma_window_send_mapped(resource->resource);
++	}
++	if (version >= ORG_KDE_PLASMA_WINDOW_INITIAL_STATE_SINCE_VERSION) {
++		org_kde_plasma_window_send_initial_state(resource->resource);
++	}
++	if (delay_active) {
++		org_kde_plasma_window_send_state_changed(resource->resource, flags);
++	}
++
++	// The client may have asked for the child first
++	struct sway_plasma_toplevel *child;
++	wl_list_for_each(child, &server.plasma_window_management->toplevels, link) {
++		if (child->state.parent != toplevel) {
++			continue;
++		}
++		struct plasma_toplevel_resource *child_resource;
++		wl_list_for_each(child_resource, &child->resources, link) {
++			if (child_resource->manager == manager_resource &&
++					wl_resource_get_client(child_resource->resource) == client &&
++					version >= ORG_KDE_PLASMA_WINDOW_PARENT_WINDOW_SINCE_VERSION) {
++				toplevel_send_parent(child_resource);
++			}
++		}
++	}
++}
++
++static void manager_handle_get_window(struct wl_client *client,
++		struct wl_resource *resource, uint32_t id, uint32_t internal_window_id) {
++	struct sway_plasma_toplevel *toplevel, *found = NULL;
++	wl_list_for_each(toplevel, &server.plasma_window_management->toplevels, link) {
++		if (toplevel->announced && toplevel->id == internal_window_id) {
++			found = toplevel;
++			break;
++		}
++	}
++	create_toplevel_resource(client, resource, id, found);
++}
++
++static void manager_handle_get_window_by_uuid(struct wl_client *client,
++		struct wl_resource *resource, uint32_t id, const char *uuid) {
++	struct sway_plasma_toplevel *toplevel, *found = NULL;
++	wl_list_for_each(toplevel, &server.plasma_window_management->toplevels, link) {
++		if (toplevel->announced && string_equal(toplevel->uuid, uuid)) {
++			found = toplevel;
++			break;
++		}
++	}
++	create_toplevel_resource(client, resource, id, found);
++}
++
++static void manager_handle_get_stacking_order(struct wl_client *client,
++		struct wl_resource *resource, uint32_t id) {
++	struct wl_resource *order_resource = wl_resource_create(client,
++		&org_kde_plasma_stacking_order_interface,
++		wl_resource_get_version(resource), id);
++	if (!order_resource) {
++		wl_client_post_no_memory(client);
++		return;
++	}
++	list_t *order = server.plasma_window_management->stacking_order;
++	for (int i = 0; i < order->length; ++i) {
++		struct sway_plasma_toplevel *toplevel = order->items[i];
++		org_kde_plasma_stacking_order_send_window(order_resource, toplevel->uuid);
++	}
++	org_kde_plasma_stacking_order_send_done(order_resource);
++	wl_resource_destroy(order_resource);
++}
++
++static const struct org_kde_plasma_window_management_interface manager_impl = {
++	.show_desktop = manager_handle_show_desktop,
++	.get_window = manager_handle_get_window,
++	.get_window_by_uuid = manager_handle_get_window_by_uuid,
++	.get_stacking_order = manager_handle_get_stacking_order,
++};
++
++static void manager_handle_resource_destroy(struct wl_resource *resource) {
++	wl_list_remove(wl_resource_get_link(resource));
++}
++
++static void handle_bind(struct wl_client *client, void *data, uint32_t version,
++		uint32_t id) {
++	struct sway_plasma_window_management *manager = data;
++	struct wl_resource *resource = wl_resource_create(client,
++		&org_kde_plasma_window_management_interface, version, id);
++	if (!resource) {
++		wl_client_post_no_memory(client);
++		return;
++	}
++	wl_resource_set_implementation(resource, &manager_impl, manager,
++		manager_handle_resource_destroy);
++
++	// Nothing is tracked while there are no clients
++	update(manager);
++	wl_list_insert(&manager->resources, wl_resource_get_link(resource));
++	struct sway_plasma_toplevel *toplevel;
++	wl_list_for_each(toplevel, &manager->toplevels, link) {
++		send_toplevel(resource, toplevel);
++	}
++	send_stacking_order(manager, resource);
++}
++
++static void handle_display_destroy(struct wl_listener *listener, void *data) {
++	struct sway_plasma_window_management *manager =
++		wl_container_of(listener, manager, display_destroy);
++	if (manager->idle) {
++		wl_event_source_remove(manager->idle);
++	}
++	wl_event_source_remove(manager->timer);
++	wl_list_remove(&manager->display_destroy.link);
++	wl_global_destroy(manager->global);
++	list_free(manager->stacking_order);
++	server.plasma_window_management = NULL;
++	free(manager);
++}
++
++struct sway_plasma_window_management *sway_plasma_window_management_create(
++		struct wl_display *display) {
++	struct sway_plasma_window_management *manager = calloc(1, sizeof(*manager));
++	if (!manager) {
++		return NULL;
++	}
++	wl_list_init(&manager->resources);
++	wl_list_init(&manager->toplevels);
++
++	manager->stacking_order = create_list();
++	manager->timer = wl_event_loop_add_timer(
++		wl_display_get_event_loop(display), handle_timer, manager);
++	if (!manager->stacking_order || !manager->timer) {
++		goto error;
++	}
++	manager->global = wl_global_create(display,
++		&org_kde_plasma_window_management_interface,
++		PLASMA_WINDOW_MANAGEMENT_VERSION, manager, handle_bind);
++	if (!manager->global) {
++		goto error;
++	}
++
++	manager->display_destroy.notify = handle_display_destroy;
++	wl_display_add_destroy_listener(display, &manager->display_destroy);
++	return manager;
++
++error:
++	if (manager->timer) {
++		wl_event_source_remove(manager->timer);
++	}
++	if (manager->stacking_order) {
++		list_free(manager->stacking_order);
++	}
++	free(manager);
++	return NULL;
++}
+diff --git a/sway/desktop/transaction.c b/sway/desktop/transaction.c
+index 5ce87c7..441186a 100644
+--- a/sway/desktop/transaction.c
++++ b/sway/desktop/transaction.c
+@@ -6,6 +6,7 @@
+ #include "sway/config.h"
+ #include "sway/scene_descriptor.h"
+ #include "sway/desktop/idle_inhibit_v1.h"
++#include "sway/desktop/plasma_window_management.h"
+ #include "sway/desktop/transaction.h"
+ #include "sway/input/cursor.h"
+ #include "sway/input/input-manager.h"
+@@ -1031,6 +1032,7 @@ static void _transaction_commit_dirty(bool server_request) {
+ 	if (!server.dirty_nodes->length) {
+ 		return;
+ 	}
++	sway_plasma_window_management_schedule_update();
+ 
+ 	if (!server.pending_transaction) {
+ 		server.pending_transaction = transaction_create();
+diff --git a/sway/input/cursor.c b/sway/input/cursor.c
+index 23fcbc3..37299dc 100644
+--- a/sway/input/cursor.c
++++ b/sway/input/cursor.c
+@@ -89,6 +89,9 @@ struct sway_node *node_at_coords(
+ 					scene_descriptor_try_get(current, SWAY_SCENE_DESC_POPUP);
+ 				if (popup && popup->view) {
+ 					con = popup->view->container;
++				} else if (popup) {
++					// A menu of a panel. Clicking it must not focus the workspace.
++					return NULL;
+ 				}
+ 			}
+ 
+diff --git a/sway/input/seat.c b/sway/input/seat.c
+index 2e57a6f..0c2af83 100644
+--- a/sway/input/seat.c
++++ b/sway/input/seat.c
+@@ -18,6 +18,7 @@
+ #include "log.h"
+ #include "sway/config.h"
+ #include "sway/desktop/plasma_shell.h"
++#include "sway/desktop/plasma_window_management.h"
+ #include "sway/scene_descriptor.h"
+ #include "sway/input/cursor.h"
+ #include "sway/input/input-manager.h"
+@@ -516,6 +517,7 @@ static void handle_keyboard_focus_change(struct wl_listener *listener,
+ 		void *data) {
+ 	struct wlr_seat_keyboard_focus_change_event *event = data;
+ 	sway_plasma_shell_handle_focus_change(event->old_surface, event->new_surface);
++	sway_plasma_window_management_schedule_update();
+ }
+ 
+ struct sway_seat *seat_create(const char *seat_name) {
+diff --git a/sway/meson.build b/sway/meson.build
+index 25f50f8..65eceec 100644
+--- a/sway/meson.build
++++ b/sway/meson.build
+@@ -20,6 +20,7 @@ sway_sources = files(
+ 	'desktop/layer_shell.c',
+ 	'desktop/output.c',
+ 	'desktop/plasma_shell.c',
++	'desktop/plasma_window_management.c',
+ 	'desktop/tearing.c',
+ 	'desktop/transaction.c',
+ 	'desktop/xdg_shell.c',
+diff --git a/sway/server.c b/sway/server.c
+index 3769ea9..0596fe0 100644
+--- a/sway/server.c
++++ b/sway/server.c
+@@ -60,6 +60,7 @@
+ #include "sway/desktop/idle_inhibit_v1.h"
+ #include "sway/desktop/kde_output_order_v1.h"
+ #include "sway/desktop/plasma_shell.h"
++#include "sway/desktop/plasma_window_management.h"
+ #include "sway/input/input-manager.h"
+ #include "sway/output.h"
+ #include "sway/server.h"
+@@ -131,7 +132,8 @@ static bool is_privileged(const struct wl_global *global) {
+ 		global == server.xdg_output_manager_v1->global ||
+ 		global == server.workspace_manager_v1->global ||
+ 		global == server.kde_output_order_v1->global ||
+-		global == server.plasma_shell->global;
++		global == server.plasma_shell->global ||
++		global == server.plasma_window_management->global;
+ }
+ 
+ static bool filter_global(const struct wl_client *client,
+@@ -590,6 +592,13 @@ bool server_init(struct sway_server *server) {
+ 		return false;
+ 	}
+ 
++	server->plasma_window_management =
++		sway_plasma_window_management_create(server->wl_display);
++	if (!server->plasma_window_management) {
++		sway_log(SWAY_ERROR, "Failed to create the Plasma window management");
++		return false;
++	}
++
+ 	struct wlr_xdg_foreign_registry *foreign_registry =
+ 		wlr_xdg_foreign_registry_create(server->wl_display);
+ 	if (!foreign_registry) {
+diff --git a/sway/tree/view.c b/sway/tree/view.c
+index 83b4972..9713a76 100644
+--- a/sway/tree/view.c
++++ b/sway/tree/view.c
+@@ -23,6 +23,7 @@
+ #include "sway/desktop/transaction.h"
+ #include "sway/desktop/idle_inhibit_v1.h"
+ #include "sway/desktop/launcher.h"
++#include "sway/desktop/plasma_window_management.h"
+ #include "sway/input/cursor.h"
+ #include "sway/ipc-server.h"
+ #include "sway/output.h"
+@@ -894,6 +895,8 @@ void view_map(struct sway_view *view, struct wlr_surface *wlr_surface,
+ 	wl_signal_add(&view->foreign_toplevel->events.destroy,
+ 			&view->foreign_destroy);
+ 
++	view->plasma_toplevel = sway_plasma_toplevel_create(view);
++
+ 	struct sway_container *container = view->container;
+ 	if (target_sibling) {
+ 		container_add_sibling(target_sibling, container, 1);
+@@ -989,6 +992,9 @@ void view_unmap(struct sway_view *view) {
+ 		view->foreign_toplevel = NULL;
+ 	}
+ 
++	sway_plasma_toplevel_destroy(view->plasma_toplevel);
++	view->plasma_toplevel = NULL;
++
+ 	struct sway_container *parent = view->container->pending.parent;
+ 	struct sway_workspace *ws = view->container->pending.workspace;
+ 	container_begin_destroy(view->container);
+@@ -1093,6 +1099,8 @@ struct sway_view *view_from_wlr_surface(struct wlr_surface *wlr_surface) {
+ void view_update_app_id(struct sway_view *view) {
+ 	const char *app_id = view_get_app_id(view);
+ 
++	sway_plasma_window_management_schedule_update();
++
+ 	if (view->foreign_toplevel && app_id) {
+ 		wlr_foreign_toplevel_handle_v1_set_app_id(view->foreign_toplevel, app_id);
+ 	}
+@@ -1144,6 +1152,7 @@ void view_update_title(struct sway_view *view, bool force) {
+ 	}
+ 
+ 	ipc_event_window(view->container, "title");
++	sway_plasma_window_management_schedule_update();
+ 
+ 	if (view->foreign_toplevel && title) {
+ 		wlr_foreign_toplevel_handle_v1_set_title(view->foreign_toplevel, title);
+@@ -1222,6 +1231,7 @@ void view_set_urgent(struct sway_view *view, bool enable) {
+ 	}
+ 
+ 	ipc_event_window(view->container, "urgent");
++	sway_plasma_window_management_schedule_update();
+ 
+ 	if (!container_is_scratchpad_hidden_or_child(view->container)) {
+ 		workspace_detect_urgent(view->container->pending.workspace);
