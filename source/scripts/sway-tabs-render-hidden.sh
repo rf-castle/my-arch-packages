@@ -7,6 +7,7 @@ set -e
 # patchのコピー
 cp "$(dirname "$0")/tabs-render-hidden.patch" $PACKAGE_PATH
 cp "$(dirname "$0")/text-input-multi.patch" $PACKAGE_PATH
+cp "$(dirname "$0")/kde-output-order.patch" $PACKAGE_PATH
 
 # タグ署名(?signed)を検証するための鍵をbuilderに取り込む
 sudo -u builder gpg --import "$PACKAGE_PATH"/keys/pgp/*.asc
@@ -36,15 +37,17 @@ check '"$_pkgname::git+'
 # source行・sha512sums行
 # 複数行に渡るため、perlを使って行を追加
 perl -0777 -i -pe '
-  s/(^source=\([\s\S]*?)(\))/\1\n        "tabs-render-hidden.patch"\n        "text-input-multi.patch"\2/m
+  s/(^source=\([\s\S]*?)(\))/\1\n        "tabs-render-hidden.patch"\n        "text-input-multi.patch"\n        "kde-output-order.patch"\2/m
 ' PKGBUILD
 check '"tabs-render-hidden.patch"'
 check '"text-input-multi.patch"'
+check '"kde-output-order.patch"'
 perl -0777 -i -pe '
-  s/(^sha512sums=\([\s\S]*?)(\))/\1\n            '\''0412dd0f61e4d121349103c6469e1314075f26a906e8bdfbf4974c4090d7906cb9434e8db308bb9304dc5e9b13a6bff181096cafd3b365effe61583b84dd7909'\''\n            '\''7350a20c34b81067d31dab8001e170ca8f22dd5ad6425a304498e220142c30babd396579856e900503875f9ea465d6353f8dcceb291489a9ceeac71b1f03e355'\''\2/m
+  s/(^sha512sums=\([\s\S]*?)(\))/\1\n            '\''0412dd0f61e4d121349103c6469e1314075f26a906e8bdfbf4974c4090d7906cb9434e8db308bb9304dc5e9b13a6bff181096cafd3b365effe61583b84dd7909'\''\n            '\''7350a20c34b81067d31dab8001e170ca8f22dd5ad6425a304498e220142c30babd396579856e900503875f9ea465d6353f8dcceb291489a9ceeac71b1f03e355'\''\n            '\''648dcbf68524e6200bf1d31e74becc2bc558f951137b7fef1d397f3b06c17ce8c180ab7210931a9ee5e5b000cc5eddcefd4171be2888544a62a8fd29f6c166fd'\''\2/m
 ' PKGBUILD
 check '0412dd0f61e4d121'
 check '7350a20c34b81067'
+check '648dcbf68524e620'
 
 # ソースディレクトリの参照を$_pkgnameにする(ライセンスのインストール先は$pkgnameのまま)
 sed -i -e 's|cd "\$pkgname"|cd "$_pkgname"|' \
@@ -58,8 +61,11 @@ check '"$_pkgname/LICENSE"'
 # text-input-multi.patch: 同じクライアントが複数のtext-inputを持つとき(JetBrains IDEの複数ウィンドウなど)、
 # IMEの確定文字列が無効なtext-inputに送られたり、片方のdisableでIMEが止まったりするのを直す。
 # また、disableを送らずにフォーカスを失ったクライアント(JetBrains Runtime)が戻ってきたとき、IMEをactivateし直す
-sed -i 's|^\(  patch -Np1 -i "\$srcdir/remove_git_version_format.patch"\)$|&\n  patch -Np1 -i "$srcdir/tabs-render-hidden.patch"\n  patch -Np1 -i "$srcdir/text-input-multi.patch"|' PKGBUILD
+# kde-output-order.patch: kde_output_order_v1を実装する。Plasma 6.8以降のplasmashellは、
+# これで画面の一覧を受け取るまでパネルも壁紙も出さない
+sed -i 's|^\(  patch -Np1 -i "\$srcdir/remove_git_version_format.patch"\)$|&\n  patch -Np1 -i "$srcdir/tabs-render-hidden.patch"\n  patch -Np1 -i "$srcdir/text-input-multi.patch"\n  patch -Np1 -i "$srcdir/kde-output-order.patch"|' PKGBUILD
 check 'patch -Np1 -i "$srcdir/tabs-render-hidden.patch"'
 check 'patch -Np1 -i "$srcdir/text-input-multi.patch"'
+check 'patch -Np1 -i "$srcdir/kde-output-order.patch"'
 
 popd
