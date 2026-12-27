@@ -1,0 +1,847 @@
+diff --git a/include/sway/desktop/kde_screen_edge_v1.h b/include/sway/desktop/kde_screen_edge_v1.h
+new file mode 100644
+index 0000000..6392747
+--- /dev/null
++++ b/include/sway/desktop/kde_screen_edge_v1.h
+@@ -0,0 +1,50 @@
++#ifndef _SWAY_DESKTOP_KDE_SCREEN_EDGE_V1_H
++#define _SWAY_DESKTOP_KDE_SCREEN_EDGE_V1_H
++#include <stdbool.h>
++#include <stdint.h>
++#include <wayland-server-core.h>
++
++struct sway_layer_surface;
++struct sway_seat;
++
++/**
++ * kde_screen_edge_v1: hides a panel until the pointer touches the edge of the
++ * output. The client decides when the panel should be hidden again.
++ */
++struct sway_kde_screen_edge_manager_v1 {
++	struct wl_global *global;
++	struct wl_list edges; // sway_kde_screen_edge::link
++
++	struct wl_listener display_destroy;
++};
++
++struct sway_kde_screen_edge {
++	struct wl_resource *resource;
++	struct sway_layer_surface *layer; // NULL if inert
++	uint32_t border; // enum kde_screen_edge_manager_v1_border
++	bool active; // the layer surface is hidden while it's mapped
++
++	struct wl_event_source *timer;
++	bool touched; // the timer is running
++	bool shown; // the pointer has just made the layer surface visible
++	uint32_t shown_time_msec;
++
++	struct wl_list link; // sway_kde_screen_edge_manager_v1::edges
++};
++
++struct sway_kde_screen_edge_manager_v1 *sway_kde_screen_edge_manager_v1_create(
++	struct wl_display *display);
++
++/**
++ * Must be called after the cursor was moved by the user. May move the cursor.
++ */
++void sway_kde_screen_edges_handle_motion(struct sway_seat *seat);
++
++void sway_kde_screen_edges_handle_touch(double lx, double ly);
++
++void sway_kde_screen_edge_handle_map(struct sway_layer_surface *layer);
++void sway_kde_screen_edge_handle_unmap(struct sway_layer_surface *layer);
++void sway_kde_screen_edge_handle_layer_destroy(
++	struct sway_layer_surface *layer);
++
++#endif
+diff --git a/include/sway/layers.h b/include/sway/layers.h
+index 9e60aa5..bbcdcfc 100644
+--- a/include/sway/layers.h
++++ b/include/sway/layers.h
+@@ -13,7 +13,9 @@ struct sway_layer_surface {
+ 	struct wl_listener new_popup;
+ 
+ 	bool mapped;
+-	struct wl_event_source *frame_timer; // only for the background layer
++	bool hidden; // by the screen edge
++	struct wl_event_source *frame_timer; // NULL until it's needed
++	struct sway_kde_screen_edge *screen_edge; // may be NULL
+ 
+ 	struct wlr_scene_tree *popups;
+ 	struct sway_popup_desc desc;
+@@ -26,6 +28,8 @@ struct sway_layer_surface {
+ 	struct wlr_layer_surface_v1 *layer_surface;
+ };
+ 
++struct sway_kde_screen_edge;
++
+ struct sway_layer_popup {
+ 	struct wlr_xdg_popup *wlr_popup;
+ 	struct wlr_scene_tree *scene;
+@@ -42,6 +46,11 @@ struct sway_output;
+ struct wlr_layer_surface_v1 *toplevel_layer_surface_from_surface(
+ 		struct wlr_surface *surface);
+ 
++/**
++ * Hide a mapped layer surface and its popups. Nothing changes for the client.
++ */
++void layer_surface_set_hidden(struct sway_layer_surface *surface, bool hidden);
++
+ void arrange_layers(struct sway_output *output);
+ 
+ void destroy_layers(struct sway_output *output);
+diff --git a/include/sway/server.h b/include/sway/server.h
+index 4a25ce9..7393815 100644
+--- a/include/sway/server.h
++++ b/include/sway/server.h
+@@ -132,6 +132,7 @@ struct sway_server {
+ 
+ 	struct sway_kde_dpms_manager *kde_dpms_manager;
+ 	struct sway_kde_output_order_v1 *kde_output_order_v1;
++	struct sway_kde_screen_edge_manager_v1 *kde_screen_edge_manager_v1;
+ 	struct sway_plasma_shell *plasma_shell;
+ 	struct sway_plasma_window_management *plasma_window_management;
+ 	struct sway_plasma_virtual_desktop_management *plasma_virtual_desktops;
+diff --git a/protocols/kde-screen-edge-v1.xml b/protocols/kde-screen-edge-v1.xml
+new file mode 100644
+index 0000000..93cb79b
+--- /dev/null
++++ b/protocols/kde-screen-edge-v1.xml
+@@ -0,0 +1,113 @@
++<?xml version="1.0" encoding="UTF-8"?>
++<protocol name="kde_screen_edge_v1">
++  <copyright>
++    SPDX-FileCopyrightText: 2023 Vlad Zahorodnii
++
++    SPDX-License-Identifier: MIT-CMU
++  </copyright>
++
++  <interface name="kde_screen_edge_manager_v1" version="1">
++    <description summary="screen edge manager">
++      This interface allows clients to associate actions with screen edges. For
++      example, showing a surface by moving the pointer to a screen edge.
++
++      Potential ways to trigger the screen edge are subject to compositor
++      policies. As an example, the compositor may consider the screen edge to be
++      triggered if the pointer hits its associated screen border. Other ways may
++      include using touchscreen or touchpad gestures.
++
++      Warning! The protocol described in this file is a desktop environment
++      implementation detail. Regular clients must not use this protocol.
++      Backward incompatible changes may be added without bumping the major
++      version of the extension.
++    </description>
++
++    <enum name="error">
++      <entry name="invalid_border" value="0"
++             summary="the specified border value is invalid"/>
++      <entry name="invalid_role" value="1"
++             summary="the surface has invalid role"/>
++      <entry name="already_constructed" value="2"
++             summary="the surface already has a screen edge"/>
++    </enum>
++
++    <request name="destroy" type="destructor">
++      <description summary="destroy the screen edge manager">
++        Destroy the screen edge manager. This doesn't destroy objects created
++        with this manager.
++      </description>
++    </request>
++
++    <enum name="border">
++      <description summary="screen border">
++        These values describe possible screen borders.
++      </description>
++      <entry name="top" value="1" summary="top screen edge"/>
++      <entry name="bottom" value="2" summary="bottom screen edge"/>
++      <entry name="left" value="3" summary="left screen edge"/>
++      <entry name="right" value="4" summary="right screen edge"/>
++    </enum>
++
++    <request name="get_auto_hide_screen_edge">
++      <description summary="create an auto hide edge">
++        Create a new auto hide screen edge object associated with the specified
++        surface and the border.
++
++        Creating a kde_auto_hide_screen_edge_v1 object does not change the
++        visibility of the surface. The kde_auto_hide_screen_edge_v1.activate
++        request must be issued in order to hide the surface.
++
++        The "border" argument must be a valid enum entry, otherwise the
++        invalid_border protocol error is raised.
++
++        The invalid_role protocol error will be raised if the specified surface
++        does not have layer_surface role.
++      </description>
++      <arg name="id" type="new_id" interface="kde_auto_hide_screen_edge_v1"
++           summary="the new screen edge"/>
++      <arg name="border" type="uint" enum="border"
++           summary="the associated screen border"/>
++      <arg name="surface" type="object" interface="wl_surface"
++           summary="the surface"/>
++    </request>
++  </interface>
++
++  <interface name="kde_auto_hide_screen_edge_v1" version="1">
++    <description summary="auto hide screen edge">
++      The auto hide screen edge object allows to hide the surface and make it
++      visible by triggering the screen edge. The screen edge is inactive and
++      the surface is visible by default.
++
++      This interface can be used to implement user interface elements such as
++      auto-hide panels or docks.
++
++      kde_auto_hide_screen_edge_v1.activate activates the screen edge and makes
++      the surface hidden. The surface can be made visible by triggering the
++      screen edge or calling kde_auto_hide_screen_edge_v1.deactivate.
++
++      If the screen edge has been triggered, it won't be re-activated again.
++      Another kde_auto_hide_screen_edge_v1.activate request must be made by the
++      client to activate the screen edge.
++    </description>
++
++    <request name="destroy" type="destructor">
++      <description summary="destroy the auto hide screen edge object">
++        Destroy the auto hide screen edge object. If the screen edge is active,
++        it will be deactivated and the surface will be made visible.
++      </description>
++    </request>
++
++    <request name="deactivate">
++      <description summary="deactivate the screen edge">
++        Deactivate the screen edge. The surface will be made visible.
++      </description>
++    </request>
++
++    <request name="activate">
++      <description summary="activate the screen edge">
++        Activate the screen edge. The surface will be hidden until the screen
++        edge is triggered.
++      </description>
++    </request>
++  </interface>
++</protocol>
+diff --git a/protocols/meson.build b/protocols/meson.build
+index 84a0727..eba6d62 100644
+--- a/protocols/meson.build
++++ b/protocols/meson.build
+@@ -13,6 +13,7 @@ protocols = [
+ 	wl_protocol_dir / 'unstable/xdg-output/xdg-output-unstable-v1.xml',
+ 	'dpms.xml',
+ 	'kde-output-order-v1.xml',
++	'kde-screen-edge-v1.xml',
+ 	'org-kde-plasma-virtual-desktop.xml',
+ 	'plasma-shell.xml',
+ 	'plasma-window-management.xml',
+diff --git a/sway/desktop/kde_screen_edge_v1.c b/sway/desktop/kde_screen_edge_v1.c
+new file mode 100644
+index 0000000..f44279a
+--- /dev/null
++++ b/sway/desktop/kde_screen_edge_v1.c
+@@ -0,0 +1,362 @@
++#include <stdlib.h>
++#include <string.h>
++#include <wayland-server-core.h>
++#include <wlr/types/wlr_compositor.h>
++#include <wlr/types/wlr_cursor.h>
++#include <wlr/types/wlr_layer_shell_v1.h>
++#include <wlr/types/wlr_output.h>
++#include <wlr/types/wlr_output_layout.h>
++#include <wlr/types/wlr_scene.h>
++#include <wlr/types/wlr_seat.h>
++#include "kde-screen-edge-v1-protocol.h"
++#include "log.h"
++#include "sway/desktop/kde_screen_edge_v1.h"
++#include "sway/input/cursor.h"
++#include "sway/input/input-manager.h"
++#include "sway/input/seat.h"
++#include "sway/layers.h"
++#include "sway/output.h"
++#include "sway/server.h"
++#include "sway/tree/root.h"
++#include "sway/tree/workspace.h"
++#include "util.h"
++
++#define KDE_SCREEN_EDGE_VERSION 1
++
++// The cursor has to stay at the edge for a moment, because it often gets there
++// by accident. KWin uses the same time.
++#define EDGE_DELAY 75 // ms
++
++// The hand is still moving when the panel appears. Without some more resistance
++// the cursor would go on to the next output, and the panel would hide again.
++#define EDGE_SHOWN_TIME 250 // ms
++
++/**
++ * Whether the point is at the edge, i.e. in the outermost pixels of the output
++ * next to the layer surface.
++ */
++static bool edge_contains(struct sway_kde_screen_edge *edge,
++		double lx, double ly, int thickness) {
++	struct wlr_box box;
++	output_get_box(edge->layer->output, &box);
++	// Don't use the whole edge, there may be several panels
++	int x, y;
++	wlr_scene_node_coords(&edge->layer->tree->node, &x, &y);
++	struct wlr_layer_surface_v1 *layer_surface = edge->layer->layer_surface;
++
++	switch (edge->border) {
++	case KDE_SCREEN_EDGE_MANAGER_V1_BORDER_TOP:
++	case KDE_SCREEN_EDGE_MANAGER_V1_BORDER_BOTTOM:
++		if (edge->border == KDE_SCREEN_EDGE_MANAGER_V1_BORDER_BOTTOM) {
++			box.y += box.height - thickness;
++		}
++		box.height = thickness;
++		box.x = x;
++		box.width = layer_surface->current.actual_width;
++		break;
++	case KDE_SCREEN_EDGE_MANAGER_V1_BORDER_LEFT:
++	case KDE_SCREEN_EDGE_MANAGER_V1_BORDER_RIGHT:
++		if (edge->border == KDE_SCREEN_EDGE_MANAGER_V1_BORDER_RIGHT) {
++			box.x += box.width - thickness;
++		}
++		box.width = thickness;
++		box.y = y;
++		box.height = layer_surface->current.actual_height;
++		break;
++	}
++	return wlr_box_contains_point(&box, lx, ly);
++}
++
++static bool edge_can_trigger(struct sway_kde_screen_edge *edge) {
++	if (!edge->layer || !edge->layer->hidden || !edge->layer->output) {
++		return false;
++	}
++	// The panel would be below these
++	if (server.session_lock.lock || root->fullscreen_global) {
++		return false;
++	}
++	struct sway_workspace *workspace =
++		output_get_active_workspace(edge->layer->output);
++	return edge->layer->output->wlr_output->enabled &&
++		!(workspace && workspace->fullscreen);
++}
++
++static bool seat_can_trigger(struct sway_seat *seat) {
++	if (seat->cursor->active_constraint) {
++		return false;
++	}
++	// The panel wouldn't get the pointer while e.g. text is selected, so it
++	// wouldn't know when to hide again. But a file can be dragged to a panel.
++	if (seat->cursor->pressed_button_count > 0 && !seat->wlr_seat->drag) {
++		return false;
++	}
++	return seatop_allows_set_cursor(seat); // not moving or resizing a window
++}
++
++static void edge_set_active(struct sway_kde_screen_edge *edge, bool active) {
++	edge->active = active;
++	if (!edge->layer) {
++		return;
++	}
++	layer_surface_set_hidden(edge->layer,
++		active && edge->layer->layer_surface->surface->mapped);
++}
++
++static bool edge_was_just_shown(struct sway_kde_screen_edge *edge) {
++	if (!edge->shown || !edge->layer || !edge->layer->output) {
++		return false;
++	}
++	edge->shown =
++		get_current_time_in_msec() - edge->shown_time_msec < EDGE_SHOWN_TIME;
++	return edge->shown;
++}
++
++static int handle_timer(void *data) {
++	struct sway_kde_screen_edge *edge = data;
++	edge->touched = false;
++	if (!edge_can_trigger(edge)) {
++		return 0;
++	}
++	struct sway_seat *seat;
++	wl_list_for_each(seat, &server.input->seats, link) {
++		struct wlr_cursor *cursor = seat->cursor->cursor;
++		// One more pixel because of push_back()
++		if (seat_can_trigger(seat) &&
++				edge_contains(edge, cursor->x, cursor->y, 2)) {
++			edge_set_active(edge, false);
++			edge->shown = true;
++			edge->shown_time_msec = get_current_time_in_msec();
++			break;
++		}
++	}
++	return 0;
++}
++
++/**
++ * If there is another output beyond the edge, nothing stops the cursor there,
++ * and it's hard to stay in the last pixel. So resist a bit. This only stops a
++ * slow cursor, because a fast one skips the last pixel.
++ */
++static void push_back(struct sway_kde_screen_edge *edge,
++		struct wlr_cursor *cursor) {
++	double dx = 0, dy = 0;
++	switch (edge->border) {
++	case KDE_SCREEN_EDGE_MANAGER_V1_BORDER_TOP:
++		dy = 1;
++		break;
++	case KDE_SCREEN_EDGE_MANAGER_V1_BORDER_BOTTOM:
++		dy = -1;
++		break;
++	case KDE_SCREEN_EDGE_MANAGER_V1_BORDER_LEFT:
++		dx = 1;
++		break;
++	case KDE_SCREEN_EDGE_MANAGER_V1_BORDER_RIGHT:
++		dx = -1;
++		break;
++	}
++	if (wlr_output_layout_output_at(root->output_layout,
++			cursor->x - dx, cursor->y - dy)) {
++		wlr_cursor_warp_closest(cursor, NULL, cursor->x + dx, cursor->y + dy);
++	}
++}
++
++void sway_kde_screen_edges_handle_motion(struct sway_seat *seat) {
++	struct sway_kde_screen_edge_manager_v1 *manager =
++		server.kde_screen_edge_manager_v1;
++	if (wl_list_empty(&manager->edges) || !seat_can_trigger(seat)) {
++		return;
++	}
++	struct wlr_cursor *cursor = seat->cursor->cursor;
++	struct sway_kde_screen_edge *edge;
++	wl_list_for_each(edge, &manager->edges, link) {
++		bool can_trigger = edge_can_trigger(edge);
++		if ((!can_trigger && !edge_was_just_shown(edge)) ||
++				!edge_contains(edge, cursor->x, cursor->y, 1)) {
++			continue;
++		}
++		if (can_trigger && !edge->touched) {
++			edge->touched = true;
++			wl_event_source_timer_update(edge->timer, EDGE_DELAY);
++		}
++		push_back(edge, cursor);
++	}
++}
++
++void sway_kde_screen_edges_handle_touch(double lx, double ly) {
++	struct sway_kde_screen_edge *edge;
++	wl_list_for_each(edge, &server.kde_screen_edge_manager_v1->edges, link) {
++		if (edge_can_trigger(edge) && edge_contains(edge, lx, ly, 2)) {
++			edge_set_active(edge, false);
++		}
++	}
++}
++
++void sway_kde_screen_edge_handle_map(struct sway_layer_surface *layer) {
++	// The client may activate the edge before it attaches the first buffer
++	if (layer->screen_edge && layer->screen_edge->active) {
++		edge_set_active(layer->screen_edge, true);
++	}
++}
++
++void sway_kde_screen_edge_handle_unmap(struct sway_layer_surface *layer) {
++	if (layer->screen_edge) {
++		edge_set_active(layer->screen_edge, false);
++	}
++}
++
++void sway_kde_screen_edge_handle_layer_destroy(
++		struct sway_layer_surface *layer) {
++	if (layer->screen_edge) {
++		layer->screen_edge->layer = NULL;
++		layer->screen_edge = NULL;
++	}
++}
++
++static void edge_handle_destroy(struct wl_client *client,
++		struct wl_resource *resource) {
++	wl_resource_destroy(resource);
++}
++
++static void edge_handle_deactivate(struct wl_client *client,
++		struct wl_resource *resource) {
++	edge_set_active(wl_resource_get_user_data(resource), false);
++}
++
++static void edge_handle_activate(struct wl_client *client,
++		struct wl_resource *resource) {
++	edge_set_active(wl_resource_get_user_data(resource), true);
++}
++
++static const struct kde_auto_hide_screen_edge_v1_interface edge_impl = {
++	.destroy = edge_handle_destroy,
++	.deactivate = edge_handle_deactivate,
++	.activate = edge_handle_activate,
++};
++
++static void edge_handle_resource_destroy(struct wl_resource *resource) {
++	struct sway_kde_screen_edge *edge = wl_resource_get_user_data(resource);
++	if (!edge) {
++		return;
++	}
++	edge_set_active(edge, false);
++	if (edge->layer) {
++		edge->layer->screen_edge = NULL;
++	}
++	wl_event_source_remove(edge->timer);
++	wl_list_remove(&edge->link);
++	free(edge);
++}
++
++static void manager_handle_destroy(struct wl_client *client,
++		struct wl_resource *resource) {
++	wl_resource_destroy(resource);
++}
++
++static void manager_handle_get_auto_hide_screen_edge(struct wl_client *client,
++		struct wl_resource *manager_resource, uint32_t id, uint32_t border,
++		struct wl_resource *surface_resource) {
++	struct sway_kde_screen_edge_manager_v1 *manager =
++		wl_resource_get_user_data(manager_resource);
++	if (border < KDE_SCREEN_EDGE_MANAGER_V1_BORDER_TOP ||
++			border > KDE_SCREEN_EDGE_MANAGER_V1_BORDER_RIGHT) {
++		wl_resource_post_error(manager_resource,
++			KDE_SCREEN_EDGE_MANAGER_V1_ERROR_INVALID_BORDER,
++			"invalid border");
++		return;
++	}
++
++	struct wlr_surface *surface = wlr_surface_from_resource(surface_resource);
++	struct wlr_layer_surface_v1 *layer_surface =
++		wlr_layer_surface_v1_try_from_wlr_surface(surface);
++	// The layer surface is destroyed together with its output, and the client
++	// may not know that yet. Then the edge is inert.
++	if (!layer_surface && (!surface->role ||
++			strcmp(surface->role->name, "zwlr_layer_surface_v1") != 0)) {
++		wl_resource_post_error(manager_resource,
++			KDE_SCREEN_EDGE_MANAGER_V1_ERROR_INVALID_ROLE,
++			"the surface must have the layer_surface role");
++		return;
++	}
++	struct sway_layer_surface *layer =
++		layer_surface ? layer_surface->data : NULL;
++	if (layer && layer->screen_edge) {
++		wl_resource_post_error(manager_resource,
++			KDE_SCREEN_EDGE_MANAGER_V1_ERROR_ALREADY_CONSTRUCTED,
++			"the surface already has a screen edge");
++		return;
++	}
++
++	struct sway_kde_screen_edge *edge = calloc(1, sizeof(*edge));
++	if (!edge) {
++		wl_client_post_no_memory(client);
++		return;
++	}
++	edge->timer = wl_event_loop_add_timer(server.wl_event_loop,
++		handle_timer, edge);
++	edge->resource = edge->timer ? wl_resource_create(client,
++		&kde_auto_hide_screen_edge_v1_interface,
++		wl_resource_get_version(manager_resource), id) : NULL;
++	if (!edge->resource) {
++		if (edge->timer) {
++			wl_event_source_remove(edge->timer);
++		}
++		free(edge);
++		wl_client_post_no_memory(client);
++		return;
++	}
++	wl_resource_set_implementation(edge->resource, &edge_impl, edge,
++		edge_handle_resource_destroy);
++	edge->border = border;
++	edge->layer = layer;
++	if (layer) {
++		layer->screen_edge = edge;
++	}
++	wl_list_insert(&manager->edges, &edge->link);
++}
++
++static const struct kde_screen_edge_manager_v1_interface manager_impl = {
++	.destroy = manager_handle_destroy,
++	.get_auto_hide_screen_edge = manager_handle_get_auto_hide_screen_edge,
++};
++
++static void handle_bind(struct wl_client *client, void *data,
++		uint32_t version, uint32_t id) {
++	struct wl_resource *resource = wl_resource_create(client,
++		&kde_screen_edge_manager_v1_interface, version, id);
++	if (!resource) {
++		wl_client_post_no_memory(client);
++		return;
++	}
++	wl_resource_set_implementation(resource, &manager_impl, data, NULL);
++}
++
++static void handle_display_destroy(struct wl_listener *listener, void *data) {
++	struct sway_kde_screen_edge_manager_v1 *manager =
++		wl_container_of(listener, manager, display_destroy);
++	wl_list_remove(&manager->display_destroy.link);
++	wl_global_destroy(manager->global);
++	free(manager);
++}
++
++struct sway_kde_screen_edge_manager_v1 *sway_kde_screen_edge_manager_v1_create(
++		struct wl_display *display) {
++	struct sway_kde_screen_edge_manager_v1 *manager =
++		calloc(1, sizeof(*manager));
++	if (!manager) {
++		return NULL;
++	}
++
++	manager->global = wl_global_create(display,
++		&kde_screen_edge_manager_v1_interface, KDE_SCREEN_EDGE_VERSION,
++		manager, handle_bind);
++	if (!manager->global) {
++		free(manager);
++		return NULL;
++	}
++	wl_list_init(&manager->edges);
++
++	manager->display_destroy.notify = handle_display_destroy;
++	wl_display_add_destroy_listener(display, &manager->display_destroy);
++
++	return manager;
++}
+diff --git a/sway/desktop/layer_shell.c b/sway/desktop/layer_shell.c
+index f89633d..faab3e9 100644
+--- a/sway/desktop/layer_shell.c
++++ b/sway/desktop/layer_shell.c
+@@ -11,6 +11,7 @@
+ #include <wlr/types/wlr_xdg_shell.h>
+ #include "log.h"
+ #include "sway/scene_descriptor.h"
++#include "sway/desktop/kde_screen_edge_v1.h"
+ #include "sway/desktop/transaction.h"
+ #include "sway/input/cursor.h"
+ #include "sway/input/input-manager.h"
+@@ -75,7 +76,10 @@ static void arrange_surface(struct sway_output *output, const struct wlr_box *fu
+ 			continue;
+ 		}
+ 
+-		wlr_scene_layer_surface_v1_configure(surface->scene, full_area, usable_area);
++		// A hidden surface doesn't take any space from the others
++		struct wlr_box hidden_usable_area = *usable_area;
++		wlr_scene_layer_surface_v1_configure(surface->scene, full_area,
++			surface->hidden ? &hidden_usable_area : usable_area);
+ 	}
+ }
+ 
+@@ -116,7 +120,8 @@ void arrange_layers(struct sway_output *output) {
+ 				&layers_above_shell[i]->children, link) {
+ 			struct sway_layer_surface *surface = scene_descriptor_try_get(node,
+ 				SWAY_SCENE_DESC_LAYER_SHELL);
+-			if (surface && surface->layer_surface->current.keyboard_interactive
++			if (surface && !surface->hidden &&
++					surface->layer_surface->current.keyboard_interactive
+ 					== ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE &&
+ 					surface->layer_surface->surface->mapped) {
+ 				topmost = surface;
+@@ -211,7 +216,7 @@ static struct sway_layer_surface *find_mapped_layer_by_client(
+ 			struct wlr_layer_surface_v1 *layer_surface = surface->layer_surface;
+ 			struct wl_resource *resource = layer_surface->resource;
+ 			if (wl_resource_get_client(resource) == client
+-					&& layer_surface->surface->mapped) {
++					&& layer_surface->surface->mapped && !surface->hidden) {
+ 				return surface;
+ 			}
+ 		}
+@@ -248,6 +253,7 @@ static void handle_node_destroy(struct wl_listener *listener, void *data) {
+ 		transaction_commit_dirty();
+ 	}
+ 
++	sway_kde_screen_edge_handle_layer_destroy(layer);
+ 	wlr_scene_node_destroy(&layer->popups->node);
+ 
+ 	wl_list_remove(&layer->map.link);
+@@ -262,17 +268,26 @@ static void handle_node_destroy(struct wl_listener *listener, void *data) {
+ 	free(layer);
+ }
+ 
++static void send_frame_done_iterator(struct wlr_surface *surface,
++		int sx, int sy, void *data) {
++	wlr_surface_send_frame_done(surface, data);
++}
++
+ /**
+- * A surface which is completely covered isn't on any output, so it never gets
+- * its frame callbacks. Clients may need to draw their background before they go
+- * on, e.g. plasmashell only creates its panels after that.
++ * A surface which is hidden or completely covered isn't on any output, so it
++ * never gets its frame callbacks. Clients may need to draw their background
++ * before they go on, e.g. plasmashell only creates its panels after that. And
++ * they don't know that a panel is hidden by a screen edge.
+  */
+ static int handle_frame_timer(void *data) {
+ 	struct sway_layer_surface *layer = data;
+ 	struct wlr_surface *surface = layer->layer_surface->surface;
+-	if (surface->mapped && wl_list_empty(&surface->current_outputs)) {
+-		struct timespec now;
+-		clock_gettime(CLOCK_MONOTONIC, &now);
++	struct timespec now;
++	clock_gettime(CLOCK_MONOTONIC, &now);
++	if (layer->hidden) {
++		wlr_layer_surface_v1_for_each_surface(layer->layer_surface,
++			send_frame_done_iterator, &now);
++	} else if (surface->mapped && wl_list_empty(&surface->current_outputs)) {
+ 		wlr_surface_send_frame_done(surface, &now);
+ 	}
+ 	return 0;
+@@ -280,8 +295,9 @@ static int handle_frame_timer(void *data) {
+ 
+ static void schedule_hidden_frame(struct sway_layer_surface *layer) {
+ 	struct wlr_layer_surface_v1 *layer_surface = layer->layer_surface;
+-	if (layer_surface->current.layer != ZWLR_LAYER_SHELL_V1_LAYER_BACKGROUND ||
+-			wl_list_empty(&layer_surface->surface->current.frame_callback_list)) {
++	if (!layer->hidden && (
++			layer_surface->current.layer != ZWLR_LAYER_SHELL_V1_LAYER_BACKGROUND ||
++			wl_list_empty(&layer_surface->surface->current.frame_callback_list))) {
+ 		return;
+ 	}
+ 	if (!layer->frame_timer) {
+@@ -293,6 +309,35 @@ static void schedule_hidden_frame(struct sway_layer_surface *layer) {
+ 	}
+ }
+ 
++static void unfocus_layer(struct sway_layer_surface *surface) {
++	struct sway_seat *seat;
++	wl_list_for_each(seat, &server.input->seats, link) {
++		if (seat->focused_layer == surface->layer_surface) {
++			seat_set_focus_layer(seat, NULL);
++		}
++	}
++}
++
++void layer_surface_set_hidden(struct sway_layer_surface *surface, bool hidden) {
++	if (surface->hidden == hidden) {
++		return;
++	}
++	surface->hidden = hidden;
++	wlr_scene_node_set_enabled(&surface->tree->node, !hidden);
++	wlr_scene_node_set_enabled(&surface->popups->node, !hidden);
++	if (hidden) {
++		unfocus_layer(surface);
++		schedule_hidden_frame(surface);
++	}
++	// While it's unmapped, it must not get a configure event which it can't
++	// acknowledge anymore. The commit handler takes care of the rest.
++	if (surface->output && surface->layer_surface->surface->mapped) {
++		arrange_layers(surface->output);
++		transaction_commit_dirty();
++	}
++	cursor_rebase_all();
++}
++
+ static void handle_surface_commit(struct wl_listener *listener, void *data) {
+ 	struct sway_layer_surface *surface =
+ 		wl_container_of(listener, surface, surface_commit);
+@@ -321,8 +366,10 @@ static void handle_map(struct wl_listener *listener, void *data) {
+ 	struct wlr_layer_surface_v1 *layer_surface =
+ 				surface->scene->layer_surface;
+ 
++	sway_kde_screen_edge_handle_map(surface);
++
+ 	// focus on new surface
+-	if (layer_surface->current.keyboard_interactive &&
++	if (layer_surface->current.keyboard_interactive && !surface->hidden &&
+ 			(layer_surface->current.layer == ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY ||
+ 			layer_surface->current.layer == ZWLR_LAYER_SHELL_V1_LAYER_TOP)) {
+ 		struct sway_seat *seat;
+@@ -342,12 +389,8 @@ static void handle_map(struct wl_listener *listener, void *data) {
+ static void handle_unmap(struct wl_listener *listener, void *data) {
+ 	struct sway_layer_surface *surface = wl_container_of(
+ 			listener, surface, unmap);
+-	struct sway_seat *seat;
+-	wl_list_for_each(seat, &server.input->seats, link) {
+-		if (seat->focused_layer == surface->layer_surface) {
+-			seat_set_focus_layer(seat, NULL);
+-		}
+-	}
++	unfocus_layer(surface);
++	sway_kde_screen_edge_handle_unmap(surface);
+ 
+ 	cursor_rebase_all();
+ }
+@@ -393,6 +436,9 @@ static void popup_handle_commit(struct wl_listener *listener, void *data) {
+ 	if (popup->wlr_popup->base->initial_commit) {
+ 		popup_unconstrain(popup);
+ 	}
++	if (popup->toplevel->hidden) {
++		schedule_hidden_frame(popup->toplevel);
++	}
+ }
+ 
+ static void popup_handle_reposition(struct wl_listener *listener, void *data) {
+diff --git a/sway/input/cursor.c b/sway/input/cursor.c
+index 328b643..8691d48 100644
+--- a/sway/input/cursor.c
++++ b/sway/input/cursor.c
+@@ -20,6 +20,7 @@
+ #include "util.h"
+ #include "sway/commands.h"
+ #include "sway/desktop/kde_dpms.h"
++#include "sway/desktop/kde_screen_edge_v1.h"
+ #include "sway/input/cursor.h"
+ #include "sway/input/keyboard.h"
+ #include "sway/input/tablet.h"
+@@ -322,6 +323,7 @@ void pointer_motion(struct sway_cursor *cursor, uint32_t time_msec,
+ 	}
+ 
+ 	wlr_cursor_move(cursor->cursor, device, dx, dy);
++	sway_kde_screen_edges_handle_motion(cursor->seat);
+ 
+ 	seatop_pointer_motion(cursor->seat, time_msec);
+ }
+@@ -422,6 +424,8 @@ static void handle_touch_down(struct wl_listener *listener, void *data) {
+ 	seat->touch_y = ly;
+ 
+ 	seatop_touch_down(seat, event, lx, ly);
++	// After that, so that the touch isn't sent to the panel which appears
++	sway_kde_screen_edges_handle_touch(lx, ly);
+ }
+ 
+ static void handle_touch_up(struct wl_listener *listener, void *data) {
+diff --git a/sway/meson.build b/sway/meson.build
+index c4e147c..3ae41f4 100644
+--- a/sway/meson.build
++++ b/sway/meson.build
+@@ -18,6 +18,7 @@ sway_sources = files(
+ 	'desktop/idle_inhibit_v1.c',
+ 	'desktop/kde_dpms.c',
+ 	'desktop/kde_output_order_v1.c',
++	'desktop/kde_screen_edge_v1.c',
+ 	'desktop/layer_shell.c',
+ 	'desktop/output.c',
+ 	'desktop/plasma_shell.c',
+diff --git a/sway/server.c b/sway/server.c
+index a5e0bae..93a2ad2 100644
+--- a/sway/server.c
++++ b/sway/server.c
+@@ -60,6 +60,7 @@
+ #include "sway/desktop/idle_inhibit_v1.h"
+ #include "sway/desktop/kde_dpms.h"
+ #include "sway/desktop/kde_output_order_v1.h"
++#include "sway/desktop/kde_screen_edge_v1.h"
+ #include "sway/desktop/plasma_shell.h"
+ #include "sway/desktop/plasma_virtual_desktop.h"
+ #include "sway/desktop/plasma_window_management.h"
+@@ -135,6 +136,7 @@ static bool is_privileged(const struct wl_global *global) {
+ 		global == server.workspace_manager_v1->global ||
+ 		global == server.kde_dpms_manager->global ||
+ 		global == server.kde_output_order_v1->global ||
++		global == server.kde_screen_edge_manager_v1->global ||
+ 		global == server.plasma_shell->global ||
+ 		global == server.plasma_window_management->global ||
+ 		global == server.plasma_virtual_desktops->global;
+@@ -596,6 +598,13 @@ bool server_init(struct sway_server *server) {
+ 		return false;
+ 	}
+ 
++	server->kde_screen_edge_manager_v1 =
++		sway_kde_screen_edge_manager_v1_create(server->wl_display);
++	if (!server->kde_screen_edge_manager_v1) {
++		sway_log(SWAY_ERROR, "Failed to create KDE screen edge manager");
++		return false;
++	}
++
+ 	server->plasma_shell = sway_plasma_shell_create(server->wl_display);
+ 	if (!server->plasma_shell) {
+ 		sway_log(SWAY_ERROR, "Failed to create Plasma shell");

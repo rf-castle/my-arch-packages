@@ -1,0 +1,597 @@
+diff --git a/include/sway/config.h b/include/sway/config.h
+index acb0bc3..f493482 100644
+--- a/include/sway/config.h
++++ b/include/sway/config.h
+@@ -282,6 +282,7 @@ struct output_config {
+ 	char *name;
+ 	int enabled;
+ 	int power;
++	bool power_off_until_input; // only used if power is 0
+ 	int width, height;
+ 	float refresh_rate;
+ 	int custom_mode;
+diff --git a/include/sway/desktop/kde_dpms.h b/include/sway/desktop/kde_dpms.h
+new file mode 100644
+index 0000000..a937198
+--- /dev/null
++++ b/include/sway/desktop/kde_dpms.h
+@@ -0,0 +1,36 @@
++#ifndef _SWAY_DESKTOP_KDE_DPMS_H
++#define _SWAY_DESKTOP_KDE_DPMS_H
++#include <stdint.h>
++#include <wayland-server-core.h>
++
++/**
++ * org_kde_kwin_dpms: PowerDevil turns off the outputs with this when the user
++ * is idle. It never turns them on again, but leaves that to the compositor. So
++ * an output which was turned off with this is turned on by the next input.
++ */
++struct sway_kde_dpms_manager {
++	struct wl_global *global;
++
++	// To ignore a pointer which is only jittering
++	uint32_t off_time_msec; // when an output was turned off
++	uint32_t motion_time_msec; // start of the current motion
++	double motion_x, motion_y;
++
++	struct wl_listener display_destroy;
++};
++
++struct sway_kde_dpms_manager *sway_kde_dpms_manager_create(
++	struct wl_display *display);
++
++/**
++ * Turn on the outputs which were turned off with org_kde_kwin_dpms. Must be
++ * called when the user presses something.
++ */
++void sway_kde_dpms_handle_press(void);
++
++/**
++ * Like sway_kde_dpms_handle_press(), but only if the pointer really moves.
++ */
++void sway_kde_dpms_handle_motion(double dx, double dy);
++
++#endif
+diff --git a/include/sway/server.h b/include/sway/server.h
+index e33ca13..4a25ce9 100644
+--- a/include/sway/server.h
++++ b/include/sway/server.h
+@@ -130,6 +130,7 @@ struct sway_server {
+ 	struct wlr_ext_workspace_manager_v1 *workspace_manager_v1;
+ 	struct wl_listener workspace_manager_v1_commit;
+ 
++	struct sway_kde_dpms_manager *kde_dpms_manager;
+ 	struct sway_kde_output_order_v1 *kde_output_order_v1;
+ 	struct sway_plasma_shell *plasma_shell;
+ 	struct sway_plasma_window_management *plasma_window_management;
+diff --git a/protocols/dpms.xml b/protocols/dpms.xml
+new file mode 100644
+index 0000000..79b7bbe
+--- /dev/null
++++ b/protocols/dpms.xml
+@@ -0,0 +1,87 @@
++<?xml version="1.0" encoding="UTF-8"?>
++<protocol name="dpms">
++  <copyright><![CDATA[
++    SPDX-FileCopyrightText: 2015 Martin Gräßlin
++
++    SPDX-License-Identifier: LGPL-2.1-or-later
++  ]]></copyright>
++  <interface name="org_kde_kwin_dpms_manager" version="1">
++      <description summary="Output dpms manager">
++          The Dpms manager allows to get a org_kde_kwin_dpms for a given wl_output.
++          The org_kde_kwin_dpms provides the currently used VESA Display Power Management
++          Signaling state (see https://en.wikipedia.org/wiki/VESA_Display_Power_Management_Signaling ).
++          In addition it allows to request a state change. A compositor is not obliged to honor it
++          and will normally automatically switch back to on state.
++
++          Warning! The protocol described in this file is a desktop environment
++          implementation detail. Regular clients must not use this protocol.
++          Backward incompatible changes may be added without bumping the major
++          version of the extension.
++      </description>
++      <request name="get">
++          <description summary="Get org_kde_kwin_dpms for wl_output">
++              Factory request to get the org_kde_kwin_dpms for a given wl_output.
++          </description>
++          <arg name="id" type="new_id" interface="org_kde_kwin_dpms"/>
++          <arg name="output" type="object" interface="wl_output"/>
++      </request>
++  </interface>
++  <interface name="org_kde_kwin_dpms" version="1">
++      <description summary="Dpms for a wl_output">
++          This interface provides information about the VESA DPMS state for a wl_output.
++          It gets created through the request get on the org_kde_kwin_dpms_manager interface.
++
++          On creating the resource the server will push whether DPSM is supported for the output,
++          the currently used DPMS state and notifies the client through the done event once all
++          states are pushed. Whenever a state changes the set of changes is committed with the
++          done event.
++      </description>
++      <event name="supported">
++          <description summary="Event indicating whether DPMS is supported on the wl_output">
++              This event gets pushed on binding the resource and indicates whether the wl_output
++              supports DPMS. There are operation modes of a Wayland server where DPMS might not
++              make sense (e.g. nested compositors).
++          </description>
++          <arg name="supported" type="uint" summary="Boolean value whether DPMS is supported (1) for the wl_output or not (0)"/>
++      </event>
++      <enum name="mode">
++            <entry name="On" value="0"/>
++            <entry name="Standby" value="1"/>
++            <entry name="Suspend" value="2"/>
++            <entry name="Off" value="3"/>
++      </enum>
++      <event name="mode">
++          <description summary="Event indicating used DPMS mode">
++              This mode gets pushed on binding the resource and provides the currently used
++              DPMS mode. It also gets pushed if DPMS is not supported for the wl_output, in that
++              case the value will be On.
++
++              The event is also pushed whenever the state changes.
++          </description>
++          <arg name="mode" type="uint" summary="The new currently used mode"/>
++      </event>
++      <event name="done">
++          <description summary="All changes are pushed">
++              This event gets pushed on binding the resource once all other states are pushed.
++
++              In addition it gets pushed whenever a state changes to tell the client that all
++              state changes have been pushed.
++          </description>
++      </event>
++      <request name="set">
++          <description summary="Request DPMS state change for the wl_output">
++              Requests that the compositor puts the wl_output into the passed mode. The compositor
++              is not obliged to change the state. In addition the compositor might leave the mode
++              whenever it seems suitable. E.g. the compositor might return to On state on user input.
++
++              The client should not assume that the mode changed after requesting a new mode.
++              Instead the client should listen for the mode event.
++          </description>
++          <arg name="mode" type="uint" summary="Requested mode"/>
++      </request>
++      <request name="release" type="destructor">
++        <description summary="release the dpms object"/>
++      </request>
++  </interface>
++</protocol>
++
+diff --git a/protocols/meson.build b/protocols/meson.build
+index 671208c..84a0727 100644
+--- a/protocols/meson.build
++++ b/protocols/meson.build
+@@ -11,6 +11,7 @@ protocols = [
+ 	wl_protocol_dir / 'stable/xdg-shell/xdg-shell.xml',
+ 	wl_protocol_dir / 'staging/cursor-shape/cursor-shape-v1.xml',
+ 	wl_protocol_dir / 'unstable/xdg-output/xdg-output-unstable-v1.xml',
++	'dpms.xml',
+ 	'kde-output-order-v1.xml',
+ 	'org-kde-plasma-virtual-desktop.xml',
+ 	'plasma-shell.xml',
+diff --git a/sway/config/output.c b/sway/config/output.c
+index 6d6afdc..3038803 100644
+--- a/sway/config/output.c
++++ b/sway/config/output.c
+@@ -229,6 +229,7 @@ static void merge_output_config(struct output_config *dst, struct output_config
+ 	}
+ 	if (src->power != -1) {
+ 		dst->power = src->power;
++		dst->power_off_until_input = src->power_off_until_input;
+ 	}
+ 	if (src->allow_tearing != -1) {
+ 		dst->allow_tearing = src->allow_tearing;
+diff --git a/sway/desktop/kde_dpms.c b/sway/desktop/kde_dpms.c
+new file mode 100644
+index 0000000..80e505e
+--- /dev/null
++++ b/sway/desktop/kde_dpms.c
+@@ -0,0 +1,233 @@
++#include <math.h>
++#include <stdlib.h>
++#include <wayland-server-core.h>
++#include <wlr/types/wlr_output.h>
++#include "dpms-protocol.h"
++#include "log.h"
++#include "sway/config.h"
++#include "sway/desktop/kde_dpms.h"
++#include "sway/output.h"
++#include "sway/server.h"
++#include "util.h"
++
++#define KDE_DPMS_VERSION 1
++
++// The hand may still be on the mouse right after the outputs are turned off,
++// and later the table may shake. Neither should turn the outputs on.
++#define MOTION_GRACE_TIME 500 // ms
++#define MOTION_WINDOW 1000 // ms
++#define MOTION_THRESHOLD 8 // px
++
++struct kde_dpms {
++	struct wl_resource *resource;
++	struct wlr_output *wlr_output;
++	bool enabled; // last state sent to the client
++
++	struct wl_listener output_commit;
++	struct wl_listener output_destroy;
++};
++
++static void send_mode(struct kde_dpms *dpms) {
++	dpms->enabled = dpms->wlr_output->enabled;
++	org_kde_kwin_dpms_send_mode(dpms->resource, dpms->enabled ?
++		ORG_KDE_KWIN_DPMS_MODE_ON : ORG_KDE_KWIN_DPMS_MODE_OFF);
++	org_kde_kwin_dpms_send_done(dpms->resource);
++}
++
++static void kde_dpms_destroy(struct kde_dpms *dpms) {
++	wl_resource_set_user_data(dpms->resource, NULL);
++	wl_list_remove(&dpms->output_commit.link);
++	wl_list_remove(&dpms->output_destroy.link);
++	free(dpms);
++}
++
++static void handle_output_commit(struct wl_listener *listener, void *data) {
++	struct kde_dpms *dpms = wl_container_of(listener, dpms, output_commit);
++	if (dpms->enabled != dpms->wlr_output->enabled) {
++		send_mode(dpms);
++	}
++}
++
++static void handle_output_destroy(struct wl_listener *listener, void *data) {
++	struct kde_dpms *dpms = wl_container_of(listener, dpms, output_destroy);
++	kde_dpms_destroy(dpms);
++}
++
++static void set_power(struct sway_output *output, bool on) {
++	struct output_config *current = find_output_config(output);
++	if (!current) {
++		sway_log(SWAY_ERROR, "Allocation failed");
++		return;
++	}
++	bool is_on = current->power != 0;
++	free_output_config(current);
++	// If it was turned off in another way, input must not turn it on
++	if (is_on == on && (!on || output->wlr_output->enabled)) {
++		return;
++	}
++
++	struct output_config *oc = new_output_config(output->wlr_output->name);
++	if (!oc) {
++		sway_log(SWAY_ERROR, "Allocation failed");
++		return;
++	}
++	oc->power = on;
++	oc->power_off_until_input = !on;
++	store_output_config(oc);
++	request_modeset();
++}
++
++static void dpms_handle_set(struct wl_client *client,
++		struct wl_resource *resource, uint32_t mode) {
++	struct kde_dpms *dpms = wl_resource_get_user_data(resource);
++	if (!dpms || mode > ORG_KDE_KWIN_DPMS_MODE_OFF) {
++		return;
++	}
++	struct sway_output *output = dpms->wlr_output->data;
++	if (!output || !output->enabled) {
++		return;
++	}
++
++	bool on = mode == ORG_KDE_KWIN_DPMS_MODE_ON;
++	if (!on) {
++		struct sway_kde_dpms_manager *manager = server.kde_dpms_manager;
++		manager->off_time_msec = get_current_time_in_msec();
++		manager->motion_x = manager->motion_y = 0;
++	}
++	set_power(output, on);
++}
++
++static void dpms_handle_release(struct wl_client *client,
++		struct wl_resource *resource) {
++	wl_resource_destroy(resource);
++}
++
++static const struct org_kde_kwin_dpms_interface dpms_impl = {
++	.set = dpms_handle_set,
++	.release = dpms_handle_release,
++};
++
++static void dpms_handle_resource_destroy(struct wl_resource *resource) {
++	struct kde_dpms *dpms = wl_resource_get_user_data(resource);
++	if (dpms) {
++		kde_dpms_destroy(dpms);
++	}
++}
++
++static void manager_handle_get(struct wl_client *client,
++		struct wl_resource *manager_resource, uint32_t id,
++		struct wl_resource *output_resource) {
++	struct wl_resource *resource = wl_resource_create(client,
++		&org_kde_kwin_dpms_interface,
++		wl_resource_get_version(manager_resource), id);
++	if (!resource) {
++		wl_client_post_no_memory(client);
++		return;
++	}
++	wl_resource_set_implementation(resource, &dpms_impl, NULL,
++		dpms_handle_resource_destroy);
++
++	struct wlr_output *wlr_output = wlr_output_from_resource(output_resource);
++	if (!wlr_output) {
++		// The output is already gone
++		org_kde_kwin_dpms_send_supported(resource, 0);
++		org_kde_kwin_dpms_send_mode(resource, ORG_KDE_KWIN_DPMS_MODE_ON);
++		org_kde_kwin_dpms_send_done(resource);
++		return;
++	}
++
++	struct kde_dpms *dpms = calloc(1, sizeof(*dpms));
++	if (!dpms) {
++		wl_client_post_no_memory(client);
++		return;
++	}
++	dpms->resource = resource;
++	dpms->wlr_output = wlr_output;
++	wl_resource_set_user_data(resource, dpms);
++	dpms->output_commit.notify = handle_output_commit;
++	wl_signal_add(&wlr_output->events.commit, &dpms->output_commit);
++	dpms->output_destroy.notify = handle_output_destroy;
++	wl_signal_add(&wlr_output->events.destroy, &dpms->output_destroy);
++
++	org_kde_kwin_dpms_send_supported(resource, 1);
++	send_mode(dpms);
++}
++
++static const struct org_kde_kwin_dpms_manager_interface manager_impl = {
++	.get = manager_handle_get,
++};
++
++static void handle_bind(struct wl_client *client, void *data,
++		uint32_t version, uint32_t id) {
++	struct wl_resource *resource = wl_resource_create(client,
++		&org_kde_kwin_dpms_manager_interface, version, id);
++	if (!resource) {
++		wl_client_post_no_memory(client);
++		return;
++	}
++	wl_resource_set_implementation(resource, &manager_impl, NULL, NULL);
++}
++
++static void handle_display_destroy(struct wl_listener *listener, void *data) {
++	struct sway_kde_dpms_manager *manager =
++		wl_container_of(listener, manager, display_destroy);
++	wl_list_remove(&manager->display_destroy.link);
++	wl_global_destroy(manager->global);
++	free(manager);
++}
++
++struct sway_kde_dpms_manager *sway_kde_dpms_manager_create(
++		struct wl_display *display) {
++	struct sway_kde_dpms_manager *manager = calloc(1, sizeof(*manager));
++	if (!manager) {
++		return NULL;
++	}
++
++	manager->global = wl_global_create(display,
++		&org_kde_kwin_dpms_manager_interface, KDE_DPMS_VERSION, manager,
++		handle_bind);
++	if (!manager->global) {
++		free(manager);
++		return NULL;
++	}
++
++	manager->display_destroy.notify = handle_display_destroy;
++	wl_display_add_destroy_listener(display, &manager->display_destroy);
++
++	return manager;
++}
++
++void sway_kde_dpms_handle_press(void) {
++	// This is stored in the config instead of the output, so that an output
++	// which disconnects while it's off can't stay off forever
++	bool changed = false;
++	for (int i = 0; i < config->output_configs->length; ++i) {
++		struct output_config *oc = config->output_configs->items[i];
++		if (oc->power == 0 && oc->power_off_until_input) {
++			oc->power = 1;
++			oc->power_off_until_input = false;
++			changed = true;
++		}
++	}
++	if (changed) {
++		sway_log(SWAY_DEBUG, "Turning on outputs because of input");
++		request_modeset();
++	}
++}
++
++void sway_kde_dpms_handle_motion(double dx, double dy) {
++	struct sway_kde_dpms_manager *manager = server.kde_dpms_manager;
++	uint32_t now = get_current_time_in_msec();
++	if (now - manager->off_time_msec < MOTION_GRACE_TIME) {
++		return;
++	}
++	if (now - manager->motion_time_msec > MOTION_WINDOW) {
++		manager->motion_time_msec = now;
++		manager->motion_x = manager->motion_y = 0;
++	}
++	manager->motion_x += dx;
++	manager->motion_y += dy;
++	if (hypot(manager->motion_x, manager->motion_y) >= MOTION_THRESHOLD) {
++		sway_kde_dpms_handle_press();
++	}
++}
+diff --git a/sway/input/cursor.c b/sway/input/cursor.c
+index 37299dc..328b643 100644
+--- a/sway/input/cursor.c
++++ b/sway/input/cursor.c
+@@ -19,6 +19,7 @@
+ #include "log.h"
+ #include "util.h"
+ #include "sway/commands.h"
++#include "sway/desktop/kde_dpms.h"
+ #include "sway/input/cursor.h"
+ #include "sway/input/keyboard.h"
+ #include "sway/input/tablet.h"
+@@ -331,6 +332,7 @@ static void handle_pointer_motion_relative(
+ 	struct wlr_pointer_motion_event *e = data;
+ 	cursor_handle_activity_from_device(cursor, &e->pointer->base);
+ 
++	sway_kde_dpms_handle_motion(e->delta_x, e->delta_y);
+ 	pointer_motion(cursor, e->time_msec, &e->pointer->base, e->delta_x,
+ 		e->delta_y, e->unaccel_dx, e->unaccel_dy);
+ }
+@@ -349,6 +351,7 @@ static void handle_pointer_motion_absolute(
+ 	double dx = lx - cursor->cursor->x;
+ 	double dy = ly - cursor->cursor->y;
+ 
++	sway_kde_dpms_handle_motion(dx, dy);
+ 	pointer_motion(cursor, event->time_msec, &event->pointer->base, dx, dy,
+ 		dx, dy);
+ }
+@@ -368,6 +371,7 @@ static void handle_pointer_button(struct wl_listener *listener, void *data) {
+ 	struct wlr_pointer_button_event *event = data;
+ 
+ 	if (event->state == WL_POINTER_BUTTON_STATE_PRESSED) {
++		sway_kde_dpms_handle_press();
+ 		cursor->pressed_button_count++;
+ 	} else {
+ 		if (cursor->pressed_button_count > 0) {
+@@ -391,6 +395,7 @@ static void handle_pointer_axis(struct wl_listener *listener, void *data) {
+ 	struct sway_cursor *cursor = wl_container_of(listener, cursor, axis);
+ 	struct wlr_pointer_axis_event *event = data;
+ 	cursor_handle_activity_from_device(cursor, &event->pointer->base);
++	sway_kde_dpms_handle_press();
+ 	dispatch_cursor_axis(cursor, event);
+ }
+ 
+@@ -403,6 +408,7 @@ static void handle_touch_down(struct wl_listener *listener, void *data) {
+ 	struct sway_cursor *cursor = wl_container_of(listener, cursor, touch_down);
+ 	struct wlr_touch_down_event *event = data;
+ 	cursor_handle_activity_from_device(cursor, &event->touch->base);
++	sway_kde_dpms_handle_press();
+ 	cursor_hide(cursor);
+ 
+ 	struct sway_seat *seat = cursor->seat;
+@@ -646,6 +652,9 @@ static void handle_tool_tip(struct wl_listener *listener, void *data) {
+ 	struct sway_cursor *cursor = wl_container_of(listener, cursor, tool_tip);
+ 	struct wlr_tablet_tool_tip_event *event = data;
+ 	cursor_handle_activity_from_device(cursor, &event->tablet->base);
++	if (event->state == WLR_TABLET_TOOL_TIP_DOWN) {
++		sway_kde_dpms_handle_press();
++	}
+ 
+ 	struct sway_tablet_tool *sway_tool = event->tool->data;
+ 	if (!sway_tool) {
+@@ -733,6 +742,9 @@ static void handle_tool_button(struct wl_listener *listener, void *data) {
+ 	struct sway_cursor *cursor = wl_container_of(listener, cursor, tool_button);
+ 	struct wlr_tablet_tool_button_event *event = data;
+ 	cursor_handle_activity_from_device(cursor, &event->tablet->base);
++	if (event->state == WLR_BUTTON_PRESSED) {
++		sway_kde_dpms_handle_press();
++	}
+ 
+ 	struct sway_tablet_tool *sway_tool = event->tool->data;
+ 	if (!sway_tool) {
+@@ -918,6 +930,7 @@ static void handle_pointer_pinch_begin(struct wl_listener *listener, void *data)
+ 			listener, cursor, pinch_begin);
+ 	struct wlr_pointer_pinch_begin_event *event = data;
+ 	cursor_handle_activity_from_device(cursor, &event->pointer->base);
++	sway_kde_dpms_handle_press();
+ 	seatop_pinch_begin(cursor->seat, event);
+ }
+ 
+@@ -942,6 +955,7 @@ static void handle_pointer_swipe_begin(struct wl_listener *listener, void *data)
+ 			listener, cursor, swipe_begin);
+ 	struct wlr_pointer_swipe_begin_event *event = data;
+ 	cursor_handle_activity_from_device(cursor, &event->pointer->base);
++	sway_kde_dpms_handle_press();
+ 	seatop_swipe_begin(cursor->seat, event);
+ }
+ 
+diff --git a/sway/input/keyboard.c b/sway/input/keyboard.c
+index d182373..940038b 100644
+--- a/sway/input/keyboard.c
++++ b/sway/input/keyboard.c
+@@ -9,6 +9,7 @@
+ #include <wlr/types/wlr_keyboard_group.h>
+ #include <xkbcommon/xkbcommon-names.h>
+ #include "sway/commands.h"
++#include "sway/desktop/kde_dpms.h"
+ #include "sway/input/input-manager.h"
+ #include "sway/input/keyboard.h"
+ #include "sway/input/seat.h"
+@@ -445,6 +446,7 @@ static void handle_key_event(struct sway_keyboard *keyboard,
+ 	bool shortcuts_inhibited = sway_inhibitor && sway_inhibitor->inhibitor->active;
+ 
+ 	if (event->state == WL_KEYBOARD_KEY_STATE_PRESSED) {
++		sway_kde_dpms_handle_press();
+ 		cursor_notify_key_press(seat->cursor);
+ 	}
+ 
+diff --git a/sway/input/switch.c b/sway/input/switch.c
+index 6aab4ad..19ca0d3 100644
+--- a/sway/input/switch.c
++++ b/sway/input/switch.c
+@@ -1,4 +1,5 @@
+ #include "sway/config.h"
++#include "sway/desktop/kde_dpms.h"
+ #include "sway/input/switch.h"
+ #include "sway/server.h"
+ #include "log.h"
+@@ -81,6 +82,11 @@ static void handle_switch_toggle(struct wl_listener *listener, void *data) {
+ 	struct wlr_switch_toggle_event *event = data;
+ 	struct sway_seat *seat = sway_switch->seat_device->sway_seat;
+ 	seat_idle_notify_activity(seat, IDLE_SOURCE_SWITCH);
++	if (event->switch_type == WLR_SWITCH_TYPE_LID &&
++			event->switch_state == WLR_SWITCH_STATE_OFF) {
++		// The lid was opened
++		sway_kde_dpms_handle_press();
++	}
+ 
+ 	struct wlr_input_device *wlr_device =
+ 		sway_switch->seat_device->input_device->wlr_device;
+diff --git a/sway/meson.build b/sway/meson.build
+index 31f0fcd..c4e147c 100644
+--- a/sway/meson.build
++++ b/sway/meson.build
+@@ -16,6 +16,7 @@ sway_sources = files(
+ 	'xdg_decoration.c',
+ 
+ 	'desktop/idle_inhibit_v1.c',
++	'desktop/kde_dpms.c',
+ 	'desktop/kde_output_order_v1.c',
+ 	'desktop/layer_shell.c',
+ 	'desktop/output.c',
+diff --git a/sway/server.c b/sway/server.c
+index 364c931..a5e0bae 100644
+--- a/sway/server.c
++++ b/sway/server.c
+@@ -58,6 +58,7 @@
+ #include "log.h"
+ #include "sway/config.h"
+ #include "sway/desktop/idle_inhibit_v1.h"
++#include "sway/desktop/kde_dpms.h"
+ #include "sway/desktop/kde_output_order_v1.h"
+ #include "sway/desktop/plasma_shell.h"
+ #include "sway/desktop/plasma_virtual_desktop.h"
+@@ -132,6 +133,7 @@ static bool is_privileged(const struct wl_global *global) {
+ 		global == server.input->transient_seat_manager->global ||
+ 		global == server.xdg_output_manager_v1->global ||
+ 		global == server.workspace_manager_v1->global ||
++		global == server.kde_dpms_manager->global ||
+ 		global == server.kde_output_order_v1->global ||
+ 		global == server.plasma_shell->global ||
+ 		global == server.plasma_window_management->global ||
+@@ -581,6 +583,12 @@ bool server_init(struct sway_server *server) {
+ 		&server->tearing_control_new_object);
+ 	wl_list_init(&server->tearing_controllers);
+ 
++	server->kde_dpms_manager = sway_kde_dpms_manager_create(server->wl_display);
++	if (!server->kde_dpms_manager) {
++		sway_log(SWAY_ERROR, "Failed to create KDE DPMS manager");
++		return false;
++	}
++
+ 	server->kde_output_order_v1 =
+ 		sway_kde_output_order_v1_create(server->wl_display);
+ 	if (!server->kde_output_order_v1) {
